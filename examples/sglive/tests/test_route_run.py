@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -148,9 +149,9 @@ def test_dictation_check_accepts_only_the_listed_actions(
         ("启动浏览器", "open_app", {"name": "edge"}, 0),
         ("启动浏览器", "open_app", {"name": "notepad"}, 1),
         ("写作业。", "dictate", {"skip": ""}, 0),
-        ("写作业。", "dictate", {"skip": "写"}, 1),
+        ("写作业。", "dictate", {"skip": "写"}, 0),
         ("帮我挑西瓜的师傅很热心。", "dictate", {"skip": ""}, 0),
-        ("帮我挑西瓜的师傅很热心。", "dictate", {"skip": "帮我"}, 1),
+        ("帮我挑西瓜的师傅很热心。", "dictate", {"skip": "帮我"}, 0),
         (
             "帮我记一下，帮我挑西瓜的师傅很热心。",
             "dictate",
@@ -180,6 +181,25 @@ def test_dictation_check_scores_the_app_and_typed_text(
     client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
     monkeypatch.setattr(httpx, "AsyncClient", lambda timeout: client)
     assert asyncio.run(dictation_route_run.main()) == exit_code
+
+
+@pytest.mark.parametrize(
+    ("text", "truncated"),
+    [
+        ("写作业。", "作业。"),
+        ("帮我挑西瓜的师傅很热心。", "挑西瓜的师傅很热心。"),
+    ],
+)
+def test_dictation_check_rejects_truncated_text(monkeypatch, text, truncated):
+    """The dictation check used to accept the right action with the first words missing."""
+    case = next(case for case in dictation_route_run.CASES if case[1] == text)
+    monkeypatch.setattr(dictation_route_run, "CASES", [case])
+    monkeypatch.setattr(
+        router,
+        "route_request",
+        AsyncMock(return_value={"action": "type_text", "text": truncated}),
+    )
+    assert asyncio.run(dictation_route_run.main()) == 1
 
 
 def test_matches_expected_checks_action_and_key_arguments() -> None:

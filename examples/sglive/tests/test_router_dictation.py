@@ -41,7 +41,9 @@ def test_desktop_leaves_input_field_and_input_method_requests_to_the_router(
     )
 
 
-def dictation(text: str, skip: str) -> dict:
+def dictation(
+    text: str, skip: str, *, log: list[str] | None = None, is_same_window: bool = True
+) -> dict:
     """The route for text when the model calls dictate with this skip."""
 
     def reply(request: httpx.Request) -> httpx.Response:
@@ -58,7 +60,14 @@ def dictation(text: str, skip: str) -> dict:
     async def go() -> dict:
         async with httpx.AsyncClient(transport=httpx.MockTransport(reply)) as http:
             return await router.route_request(
-                http, "http://model/v1", "model", text, [], "Active window: Notes", ""
+                http,
+                "http://model/v1",
+                "model",
+                text,
+                log or [],
+                "Active window: Notes",
+                "",
+                is_same_window=is_same_window,
             )
 
     return asyncio.run(go())
@@ -121,6 +130,25 @@ TYPED = [
     "  you: type_text Milk and eggs.",
 ]
 LONG = "Buy milk. " * 30
+
+
+@pytest.mark.parametrize(
+    ("text", "skip", "same_window", "typed"),
+    [
+        ("写日记。", "写", True, "写日记。"),
+        ("帮我带路的人走了。", "帮我", True, "帮我带路的人走了。"),
+        ("写：早点出发。", "写", True, "早点出发。"),
+        ("帮我记一下，写日记。", "帮我记一下，", True, "写日记。"),
+        ("写明天见", "写", False, "明天见"),
+    ],
+)
+def test_dictation_keeps_opening_words_after_a_line_break(
+    text, skip, same_window, typed
+):
+    """The router dropped the verb at the start of a dictated to-do."""
+    log = TYPED + ['User: "换行"', "  you: press_key Enter"]
+    route = dictation(text, skip, log=log, is_same_window=same_window)
+    assert route == {"action": "type_text", "text": typed}
 
 
 @pytest.mark.parametrize(

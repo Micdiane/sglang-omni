@@ -451,7 +451,8 @@ async def route_request(
         ("Mac" if MACOS or CLIENT else "Windows computer") if DESKTOP else "web browser"
     )
     session = "\n".join(log) or "(nothing yet)"
-    if is_same_window and is_dictating(log):
+    dictating = is_same_window and is_dictating(log)
+    if dictating:
         prompt = dictation_prompt(DESKTOP)
         prompt += MESSAGE_THANKS_RULE if THANKS.search(text) else ""
     else:
@@ -569,6 +570,13 @@ async def route_request(
             and text[: len(skip)].casefold() == skip.casefold()
         ):
             skip = skip.rstrip(ASCII_WORD_CHARS)
+        elif (
+            dictating
+            and skip in ("写", "帮我")
+            and re.match(r"[\u4e00-\u9fff]", text[len(skip) :])
+        ):
+            # Note (Yuanfan Chen): Qwen treats the start of a dictated to-do like 写日记 as a command to type 日记.
+            skip = ""
         # Note (Jiaxin Deng): the model marked "D.M.V" and other content as instruction words; only a real
         # instruction phrase may be dropped.
         instruction = INSTRUCTION_WORDS.search(text) if skip else None
