@@ -190,6 +190,57 @@ def test_engine_factory_honors_operator_prefill_and_mixed_chunk_overrides(
 
 
 @pytest.mark.parametrize(
+    ("max_seq_len", "override_value", "expected_context_length"),
+    [(4096, 2048, 2048), (4096, None, 4096)],
+    ids=["replaces-max-seq-len", "null-keeps-max-seq-len"],
+)
+def test_engine_factory_accepts_engine_context_length_override(
+    monkeypatch: pytest.MonkeyPatch,
+    max_seq_len: int,
+    override_value: int | None,
+    expected_context_length: int,
+) -> None:
+    monkeypatch.setattr(stages, "resolve_checkpoint", lambda path: path)
+    monkeypatch.setattr(
+        stages,
+        "load_checkpoint_config",
+        lambda path: {
+            "model_type": "dense",
+            "audio_tokenizer_config": {"enc_kwargs": {"latent_dim": LATENT_DIM}},
+        },
+    )
+    monkeypatch.setattr(
+        stages.ModelRegistry, "models", dict(stages.ModelRegistry.models)
+    )
+    captured_context: list[int | None] = []
+    captured_overrides: list[dict[str, object]] = []
+
+    class StopBeforeInfrastructure(Exception):
+        pass
+
+    def record_server_args(
+        checkpoint: str, context_length: int | None, **overrides: object
+    ) -> None:
+        captured_context.append(context_length)
+        captured_overrides.append(dict(overrides))
+        raise StopBeforeInfrastructure
+
+    monkeypatch.setattr(stages, "build_sglang_server_args", record_server_args)
+    with pytest.raises(StopBeforeInfrastructure):
+        stages.create_tts_engine_executor(
+            "checkpoint",
+            max_seq_len=max_seq_len,
+            enable_acoustic_graph=True,
+            device="cpu",
+            server_args_overrides={"context_length": override_value},
+        )
+
+    assert captured_context == [expected_context_length]
+    assert "context_length" not in captured_overrides[0]
+    assert captured_overrides[0]["chunked_prefill_size"] == expected_context_length
+
+
+@pytest.mark.parametrize(
     "attention_backend,expected_backend",
     [
         ("triton", CudaGraphBackend.BREAKABLE),

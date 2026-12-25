@@ -192,6 +192,14 @@ def create_thinker_executor(
     AutoConfig.register(Ming3AudioConfig.model_type, Ming3AudioConfig, exist_ok=True)
     ModelRegistry.models["BailingMoeV3ForCausalLM"] = Ming3AudioThinker
     overrides = dict(server_args_overrides or {})
+    if "context_length" in overrides:
+        context_length = overrides.pop("context_length")
+        if context_length is not None:
+            max_seq_len = int(context_length)
+        else:
+            pass
+    else:
+        pass
     speculative_algorithm = SpeculativeAlgorithm.from_string(
         overrides.get("speculative_algorithm")
     )

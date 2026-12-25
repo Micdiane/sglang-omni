@@ -651,6 +651,67 @@ def test_ming_thinker_factory_registers_hf_config_before_server_args(
     assert captured_server_args_kwargs["sampling_backend"] == "pytorch"
 
 
+@pytest.mark.parametrize(
+    ("thinker_max_seq_len", "override_value", "expected_context_length"),
+    [(8192, 4096, 4096), (8192, None, 8192)],
+    ids=["replaces-max-seq-len", "null-keeps-max-seq-len"],
+)
+def test_ming_thinker_factory_accepts_engine_context_length_override(
+    monkeypatch: pytest.MonkeyPatch,
+    thinker_max_seq_len: int,
+    override_value: int | None,
+    expected_context_length: int,
+) -> None:
+    from sglang_omni.models.ming_omni import stages
+    from sglang_omni.scheduling.sglang_backend import pin_resolved_device_type
+
+    captured_context: list[int | None] = []
+    captured_overrides: list[dict[str, object]] = []
+
+    registration_module = ModuleType("sglang_omni.models.ming_omni.registration")
+    registration_module.register_ming_hf_config = lambda: None
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang_omni.models.ming_omni.registration",
+        registration_module,
+    )
+
+    backend_module = ModuleType("sglang_omni.scheduling.sglang_backend")
+
+    def record_server_args(
+        model_path: str, context_length: int | None, **overrides: object
+    ) -> SimpleNamespace:
+        captured_context.append(context_length)
+        captured_overrides.append(dict(overrides))
+        return SimpleNamespace(tp_size=1)
+
+    backend_module.build_sglang_server_args = record_server_args
+    backend_module.pin_resolved_device_type = pin_resolved_device_type
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang_omni.scheduling.sglang_backend",
+        backend_module,
+    )
+
+    bootstrap_module = ModuleType("sglang_omni.models.ming_omni.bootstrap")
+    bootstrap_module.create_thinker_scheduler = lambda *args, **kwargs: object()
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang_omni.models.ming_omni.bootstrap",
+        bootstrap_module,
+    )
+
+    stages.create_sglang_thinker_executor_from_config(
+        model_path="dummy",
+        device="cpu",
+        thinker_max_seq_len=thinker_max_seq_len,
+        server_args_overrides={"context_length": override_value},
+    )
+
+    assert captured_context == [expected_context_length]
+    assert "context_length" not in captured_overrides[0]
+
+
 def test_ming_arch_override_uses_composite_llm_config() -> None:
     from sglang_omni.model_runner.model_worker import ModelWorker
 

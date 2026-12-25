@@ -591,6 +591,14 @@ def create_tts_engine_executor(
         audio_patch_token_id = speech_config.audio_patch_token_id
         audio_end_token_id = speech_config.audio_end_token_id
     overrides = copy.deepcopy(server_args_overrides or {})
+    if "context_length" in overrides:
+        context_length = overrides.pop("context_length")
+        if context_length is not None:
+            max_seq_len = int(context_length)
+        else:
+            pass
+    else:
+        pass
     overrides.update(
         tp_size=tp_size,
         trust_remote_code=False,

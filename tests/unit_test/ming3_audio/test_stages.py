@@ -141,3 +141,48 @@ def test_thinker_statistics_reach_the_client_with_text_and_speech(
         assert extension is None
     else:
         assert extension.spec_tokens_details.model_dump() == speculative_details
+
+
+@pytest.mark.parametrize(
+    ("max_seq_len", "override_value", "expected_context_length"),
+    [(8192, 4096, 4096), (8192, None, 8192)],
+    ids=["replaces-max-seq-len", "null-keeps-max-seq-len"],
+)
+def test_thinker_accepts_engine_context_length_override(
+    monkeypatch: pytest.MonkeyPatch,
+    max_seq_len: int,
+    override_value: int | None,
+    expected_context_length: int,
+) -> None:
+    captured_context: list[int | None] = []
+    captured_overrides: list[dict[str, object]] = []
+
+    def record_server_args(
+        model_path: str, context_length: int | None, **overrides: object
+    ) -> None:
+        captured_context.append(context_length)
+        captured_overrides.append(dict(overrides))
+
+    monkeypatch.setattr(stages, "build_sglang_server_args", record_server_args)
+    monkeypatch.setattr(
+        stages,
+        "create_sglang_infrastructure",
+        Mock(return_value=(None, None, None, None, None)),
+    )
+    monkeypatch.setattr(stages, "Ming3AudioModelRunner", Mock())
+    monkeypatch.setattr(stages, "get_tokenizer", Mock())
+    monkeypatch.setattr(
+        stages.ModelRegistry, "models", dict(stages.ModelRegistry.models)
+    )
+    monkeypatch.setattr(stages, "OmniScheduler", Mock())
+
+    stages.create_thinker_executor(
+        "unused",
+        max_seq_len=max_seq_len,
+        enable_async_decode=False,
+        device="cpu",
+        server_args_overrides={"context_length": override_value},
+    )
+
+    assert captured_context == [expected_context_length]
+    assert "context_length" not in captured_overrides[0]

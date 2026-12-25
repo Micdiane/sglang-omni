@@ -406,6 +406,14 @@ def create_sglang_thinker_executor_from_config(
     gpu_id = concrete_device.index or 0
 
     overrides = dict(server_args_overrides or {})
+    if "context_length" in overrides:
+        context_length = overrides.pop("context_length")
+        if context_length is not None:
+            thinker_max_seq_len = int(context_length)
+        else:
+            pass
+    else:
+        pass
     overrides.setdefault("sampling_backend", "pytorch")
     overrides.setdefault("trust_remote_code", False)
     overrides["tp_size"] = tp_size

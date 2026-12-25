@@ -540,3 +540,39 @@ def test_asr_mtp_rejects_unused_local_weights(
     )
     with pytest.raises(ValueError, match="model.layers.24.extra.weight"):
         draft.load_weights([(projection, torch.zeros(1))])
+
+
+@pytest.mark.usefixtures("mock_thinker_runtime")
+@pytest.mark.parametrize(
+    ("max_seq_len", "override_value", "expected_context_length"),
+    [(8192, 4096, 4096), (8192, None, 8192)],
+    ids=["replaces-max-seq-len", "null-keeps-max-seq-len"],
+)
+def test_thinker_accepts_engine_context_length_override(
+    monkeypatch: pytest.MonkeyPatch,
+    max_seq_len: int,
+    override_value: int | None,
+    expected_context_length: int,
+) -> None:
+    captured_context: list[int | None] = []
+    captured_overrides: list[dict[str, object]] = []
+
+    def record_server_args(
+        model_path: str, context_length: int | None, **overrides: object
+    ) -> None:
+        captured_context.append(context_length)
+        captured_overrides.append(dict(overrides))
+
+    monkeypatch.setattr(stages, "build_sglang_server_args", record_server_args)
+    pipeline = Ming3ASRPipelineConfig(model_path="target-checkpoint")
+    arguments = resolve_stage_factory_args(pipeline.stage_named("thinker"), pipeline)
+    arguments.update(
+        device="cpu",
+        max_seq_len=max_seq_len,
+        server_args_overrides={"context_length": override_value},
+    )
+
+    create_thinker_executor(**arguments)
+
+    assert captured_context == [expected_context_length]
+    assert "context_length" not in captured_overrides[0]

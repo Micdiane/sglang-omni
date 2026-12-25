@@ -63,3 +63,46 @@ def test_thinker_factory_preserves_tp_and_cfg_configuration(
         )
     else:
         assert settings["attention_backend"] == "flashinfer"
+
+
+@pytest.mark.parametrize(
+    ("max_seq_len", "override_value", "expected_context_length"),
+    [(8192, 4096, 4096), (8192, None, 8192)],
+    ids=["replaces-max-seq-len", "null-keeps-max-seq-len"],
+)
+def test_thinker_factory_accepts_engine_context_length_override(
+    monkeypatch: pytest.MonkeyPatch,
+    max_seq_len: int,
+    override_value: int | None,
+    expected_context_length: int,
+) -> None:
+    captured_context: list[int | None] = []
+    captured_overrides: list[dict[str, object]] = []
+    server_args = SimpleNamespace(
+        dllm_algorithm="LowConfidence", mem_fraction_static=0.5
+    )
+
+    def record_server_args(
+        model_path: str, context_length: int | None, **overrides: object
+    ) -> SimpleNamespace:
+        captured_context.append(context_length)
+        captured_overrides.append(dict(overrides))
+        return server_args
+
+    monkeypatch.setattr(stages, "build_sglang_server_args", record_server_args)
+    monkeypatch.setattr(stages, "create_dllm_thinker_scheduler", Mock())
+    monkeypatch.setattr(stages, "resolved_view", lambda args: args)
+    monkeypatch.setattr(
+        platforms, "current_platform", SimpleNamespace(device_type="cuda")
+    )
+
+    stages.create_sglang_dllm_thinker_executor_from_config(
+        "model",
+        device="cuda",
+        gpu_id=0,
+        max_seq_len=max_seq_len,
+        server_args_overrides={"context_length": override_value},
+    )
+
+    assert captured_context == [expected_context_length]
+    assert "context_length" not in captured_overrides[0]

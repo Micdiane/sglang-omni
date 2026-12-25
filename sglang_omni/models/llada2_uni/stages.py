@@ -184,6 +184,14 @@ def create_sglang_dllm_thinker_executor_from_config(
     else:
         pass
     overrides.update(server_args_overrides or {})
+    if "context_length" in overrides:
+        context_length = overrides.pop("context_length")
+        if context_length is not None:
+            max_seq_len = int(context_length)
+        else:
+            pass
+    else:
+        pass
     overrides["tp_size"] = tp_size
     if enable_serial_offload:
         if concrete_device.type != "cuda" or int(overrides.get("tp_size", 1)) != 1:
