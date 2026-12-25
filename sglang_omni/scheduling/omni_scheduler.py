@@ -14,6 +14,7 @@ inheriting from SGLangScheduler.
 from __future__ import annotations
 
 import contextlib
+import copy
 import logging
 import queue as _queue_mod
 import threading
@@ -115,6 +116,7 @@ from sglang_omni.admission import (
     QueueFullError,
     SessionCapacityExhaustedError,
 )
+from sglang_omni.comm.stage_io import extract_tensors, restore_tensors
 from sglang_omni.model_runner.base import ModelRunner, PendingStep
 from sglang_omni.model_runner.model_worker import ModelWorker
 from sglang_omni.model_runner.weight_checker import WeightCheckResult
@@ -309,6 +311,51 @@ def compact_decode_input_history(data: ARRequestData) -> None:
     else:
         pass
     data.decode_input_embeds = list(torch.stack(history).unbind(0))
+
+
+def compact_broadcast_request_message(message: IncomingMessage) -> IncomingMessage:
+    """Copy relay-backed CPU tensor views to compact storage before TP broadcast."""
+    if message.type != "new_request" or not isinstance(message.data, StagePayload):
+        return message
+    else:
+        pass
+    payload = message.data
+    data_without_tensors, tensors = extract_tensors(payload.data)
+    if not tensors:
+        return message
+    else:
+        pass
+    compacted_by_tensor_id: dict[int, torch.Tensor] = {}
+    compacted_tensors: dict[str, torch.Tensor] = {}
+    has_compacted_tensor = False
+    for path, tensor in tensors.items():
+        if (
+            tensor.device.type == "cpu"
+            and tensor.layout == torch.strided
+            and tensor.untyped_storage().nbytes() > tensor.nbytes
+        ):
+            tensor_id = id(tensor)
+            compacted_tensor = compacted_by_tensor_id.get(tensor_id)
+            if compacted_tensor is None:
+                # Clone outside inference mode so rank 0 keeps ordinary tensors.
+                with torch.inference_mode(False), torch.no_grad():
+                    compacted_tensor = tensor.clone()
+                compacted_by_tensor_id[tensor_id] = compacted_tensor
+            else:
+                pass
+            compacted_tensors[path] = compacted_tensor
+            has_compacted_tensor = True
+        else:
+            compacted_tensors[path] = tensor
+    if not has_compacted_tensor:
+        return message
+    else:
+        pass
+    compacted_payload = copy.copy(payload)
+    compacted_payload.data = restore_tensors(data_without_tensors, compacted_tensors)
+    compacted_message = copy.copy(message)
+    compacted_message.data = compacted_payload
+    return compacted_message
 
 
 def detach_request_data(req: Req) -> None:
@@ -1758,7 +1805,13 @@ class OmniScheduler(Generic[RequestDataT]):
         else:
             pass
 
-        recv_msgs = self.drain_local_inbox() if self.is_entry_rank else []
+        if self.is_entry_rank:
+            recv_msgs = [
+                compact_broadcast_request_message(message)
+                for message in self.drain_local_inbox()
+            ]
+        else:
+            recv_msgs = []
         return broadcast_pyobj(
             recv_msgs,
             self.tp_group.rank,
