@@ -41,6 +41,8 @@ from sglang.srt.session.streaming_session import SessionSlot
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.tree_slots import tree_slots_of
 
+from sglang_omni.admission import SessionCapacityExhaustedError
+from sglang_omni.pipeline.stage.stream_queue import StreamItem
 from sglang_omni.proto.request import OmniRequest, StagePayload
 from sglang_omni.proto.session import SessionIdentity, SessionOperation, TimedChunk
 from sglang_omni.scheduling import omni_scheduler
@@ -135,12 +137,16 @@ def scheduler(monkeypatch: pytest.MonkeyPatch) -> OmniScheduler:
         session_scheduler.request_admission_lock = RLock()
         session_scheduler.aborted_request_ids = set()
         session_scheduler.aborted_request_id_order = deque()
+        session_scheduler.completed_request_ids = {}
         session_scheduler.pending_request_builds = {}
         session_scheduler.pending_request_admissions = {}
         session_scheduler.backlogged_request_build_payloads = deque()
         session_scheduler.deferred_request_payloads = {}
         session_scheduler.dirty_deferred_request_ids = set()
         session_scheduler.pending_stream_ingress = {}
+        session_scheduler.stream_chunk_handler = None
+        session_scheduler.stream_done_handler = None
+        session_scheduler.prompt_cache_epoch = 0
         session_scheduler.first_emit_done = set()
         session_scheduler.prefill_start_done = set()
         session_scheduler.prefill_end_done = set()
@@ -403,3 +409,224 @@ def test_a_kv_refusal_does_not_carry_over_to_the_sessions_next_unit(
     assert scheduler.outbox.empty(), "the earlier refusal does not end the retry"
     assert not retry.kv_admission_refused
     assert retry.req.kv is long_slot.kv, "the retry runs on the session's KV"
+
+
+def open_session(scheduler: OmniScheduler, session_id: str) -> None:
+    """Open a streaming session without retained KV."""
+    scheduler.session_bridge.apply_operation(
+        StagePayload(f"open-{session_id}", OmniRequest(None), {}),
+        SessionOperation("open", SessionIdentity(session_id), ("thinker",)),
+    )
+
+
+def finish_running_unit(
+    scheduler: OmniScheduler, session_id: str, request_data: SGLangARRequestData
+) -> None:
+    """Finish an admitted session unit and hand its allocated KV back to its session."""
+    session_request = request_data.req
+    assert session_request is not None
+    session_request.finish_outside_step(FINISH_LENGTH(length=0))
+    scheduler.running_batch = ScheduleBatch(reqs=[], batch_is_full=False)
+    scheduler.last_batch = None
+    scheduler.request_retirer.release(session_request, checkpoint=True)
+    scheduler.session_controller.get(session_id).finish_req(session_request)
+    scheduler.session_bridge.complete(session_request.rid)
+
+
+def test_transient_kv_reservation_queues_units_in_fifo_order_and_admits_once_kv_frees(
+    scheduler: OmniScheduler,
+) -> None:
+    """A session unit blocked only by in-flight KV reservations waits in FIFO order and is admitted once reservations drop."""
+    bridge = scheduler.session_bridge
+    for session_id in ("active", "first", "second"):
+        open_session(scheduler, session_id)
+
+    # active-1 reserves 3 of 4 pages, then allocates 1 page on prefill leaving 3 pages free and 2 pages reserved.
+    active_unit = enqueue_unit(scheduler, "active", "active-1", [1, 2], 32)
+    running_batch = scheduler.get_next_batch_to_run()
+    assert running_batch is not None and running_batch.reqs == [active_unit.req]
+    assert scheduler.token_to_kv_pool_allocator.available_size() == 3 * PAGE_SIZE
+
+    # first-1 needs 2 pages (fits in 3 free, exceeds 3 free with active-1's 2-page reservation).
+    # second-1 needs 1 page (would fit beside active-1, but stays behind first-1 in FIFO order).
+    first_waiter = enqueue_unit(scheduler, "first", "first-1", [3, 4], 16)
+    second_waiter = enqueue_unit(scheduler, "second", "second-1", [5, 6], 4)
+
+    assert scheduler.outbox.empty()
+    assert not scheduler.waiting_queue
+    assert list(bridge.capacity_waiting_units) == ["first-1", "second-1"]
+    assert bridge.units_by_request_id["first-1"].is_waiting_for_capacity
+    assert bridge.units_by_request_id["second-1"].is_waiting_for_capacity
+    assert scheduler.queued_admission_count() == 2
+    assert set(scheduler.active_request_ids()) >= {"first-1", "second-1"}
+
+    chunk = StreamItem(chunk_id=0, data="hello", from_stage="thinker")
+    scheduler.on_stream_chunk("first-1", chunk)
+    scheduler.on_stream_done("first-1")
+    assert "first-1" in scheduler.pending_stream_ingress
+
+    finish_running_unit(scheduler, "active", active_unit)
+    assert scheduler.token_to_kv_pool_allocator.available_size() == 3 * PAGE_SIZE
+
+    next_batch = scheduler.get_next_batch_to_run()
+
+    assert next_batch is not None
+    assert next_batch.reqs == [first_waiter.req]
+    assert list(scheduler.waiting_queue) == [second_waiter.req]
+    assert not bridge.capacity_waiting_units
+    assert not bridge.units_by_request_id["first-1"].is_waiting_for_capacity
+    assert not bridge.units_by_request_id["second-1"].is_waiting_for_capacity
+    assert bridge.units_by_request_id["first-1"].is_enqueued
+    assert bridge.units_by_request_id["second-1"].is_enqueued
+    assert list(first_waiter.stream_chunks) == [chunk]
+    assert first_waiter.stream_done is True
+    assert scheduler.outbox.empty()
+
+    finish_running_unit(scheduler, "first", first_waiter)
+    assert scheduler.token_to_kv_pool_allocator.available_size() == 2 * PAGE_SIZE
+
+    second_batch = scheduler.get_next_batch_to_run()
+
+    assert second_batch is not None and second_batch.reqs == [second_waiter.req]
+    assert not scheduler.waiting_queue
+    assert scheduler.outbox.empty()
+
+
+@pytest.mark.parametrize(
+    "has_running_unit", [False, True], ids=["empty-pool", "busy-pool"]
+)
+def test_oversized_session_unit_is_rejected_immediately(
+    scheduler: OmniScheduler, has_running_unit: bool
+) -> None:
+    """A session unit needing more KV pages than are available is rejected immediately instead of queueing forever."""
+    bridge = scheduler.session_bridge
+    if has_running_unit:
+        open_session(scheduler, "active")
+        active_unit = enqueue_unit(scheduler, "active", "active-1", [1, 2], 32)
+        batch = scheduler.get_next_batch_to_run()
+        assert batch is not None and batch.reqs == [active_unit.req]
+    else:
+        pass
+
+    open_session(scheduler, "oversized")
+    # 4 prompt + 64 output = 68 tokens -> 5 pages (80 slots), larger than the entire 4-page pool.
+    enqueue_unit(scheduler, "oversized", "oversized-1", [1, 2, 3, 4], 64)
+
+    error = scheduler.outbox.get_nowait()
+    assert (error.request_id, error.type) == ("oversized-1", "error")
+    assert isinstance(error.data, SessionCapacityExhaustedError)
+    assert (
+        str(error.data) == "session_capacity_exhausted: session KV capacity exhausted"
+    )
+    assert scheduler.outbox.empty()
+    assert not bridge.capacity_waiting_units
+    assert "oversized-1" not in bridge.units_by_request_id
+    assert bridge.sessions["oversized"].unit is None
+    assert not scheduler.waiting_queue
+
+
+def test_waiting_unit_fails_when_running_unit_consumes_its_remaining_kv_and_unblocks_smaller_waiter(
+    scheduler: OmniScheduler,
+) -> None:
+    """If in-flight allocation shrinks free KV below a waiter's own need, that waiter fails cleanly and a smaller waiter behind it is admitted."""
+    bridge = scheduler.session_bridge
+    open_session_with_history(scheduler, "active", LONG_HISTORY_IDS)
+    open_session(scheduler, "large")
+    open_session(scheduler, "small")
+    assert scheduler.token_to_kv_pool_allocator.available_size() == 3 * PAGE_SIZE
+
+    active_unit = enqueue_unit(scheduler, "active", "active-1", [1, 2, 3, 4], 20)
+    # large-1 needs 3 pages (fits in 3 free now, blocked by active-1's 2-page reservation).
+    enqueue_unit(scheduler, "large", "large-1", [1, 2, 3, 4], 36)
+    small_waiter = enqueue_unit(scheduler, "small", "small-1", [5, 6], 4)
+    assert list(bridge.capacity_waiting_units) == ["large-1", "small-1"]
+
+    # active-1 extends onto a second page, leaving only 2 free pages when it finishes.
+    active_batch = scheduler.get_next_batch_to_run()
+    assert active_batch is not None and active_batch.reqs == [active_unit.req]
+    finish_running_unit(scheduler, "active", active_unit)
+    assert scheduler.token_to_kv_pool_allocator.available_size() == 2 * PAGE_SIZE
+
+    next_batch = scheduler.get_next_batch_to_run()
+
+    error = scheduler.outbox.get_nowait()
+    assert (error.request_id, error.type) == ("large-1", "error")
+    assert isinstance(error.data, SessionCapacityExhaustedError)
+    assert (
+        str(error.data) == "session_capacity_exhausted: session KV capacity exhausted"
+    )
+    assert scheduler.outbox.empty()
+    assert "large-1" not in bridge.units_by_request_id
+    assert bridge.sessions["large"].unit is None
+    assert not bridge.capacity_waiting_units
+    assert next_batch is not None and next_batch.reqs == [small_waiter.req]
+
+
+def test_aborting_waiting_session_unit_cleans_up_queue_and_preserves_retained_kv(
+    scheduler: OmniScheduler,
+) -> None:
+    """Aborting a session unit while it waits for KV capacity removes it from the queue without dropping the session's retained KV."""
+    bridge = scheduler.session_bridge
+    waiter_slot = open_session_with_history(scheduler, "waiter", LONG_HISTORY_IDS)
+    open_session(scheduler, "active")
+    assert scheduler.token_to_kv_pool_allocator.available_size() == 3 * PAGE_SIZE
+
+    enqueue_unit(scheduler, "active", "active-1", [1, 2], 32)
+    enqueue_unit(scheduler, "waiter", "waiter-1", [3, 4], 16)
+    assert list(bridge.capacity_waiting_units) == ["waiter-1"]
+
+    scheduler.abort("waiter-1")
+
+    assert not bridge.capacity_waiting_units
+    assert "waiter-1" not in bridge.units_by_request_id
+    assert bridge.sessions["waiter"].unit is None
+    assert scheduler.tree_cache.session.slots["waiter"] is waiter_slot
+    assert waiter_slot.kv.kv_committed_len == len(LONG_HISTORY_IDS)
+    assert scheduler.token_to_kv_pool_allocator.available_size() == 3 * PAGE_SIZE
+
+    scheduler.abort("active-1")
+    retry = enqueue_unit(scheduler, "waiter", "waiter-2", [3, 4], 16)
+    batch = scheduler.get_next_batch_to_run()
+
+    assert batch is not None and batch.reqs == [retry.req]
+    assert retry.req.kv is waiter_slot.kv
+    assert scheduler.outbox.empty()
+
+
+def test_waiting_session_unit_times_out_with_session_capacity_exhausted(
+    scheduler: OmniScheduler, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A capacity-waiting session unit that exceeds SGLANG_REQ_WAITING_TIMEOUT fails with session_capacity_exhausted."""
+    bridge = scheduler.session_bridge
+    monkeypatch.setenv("SGLANG_REQ_WAITING_TIMEOUT", "10")
+    monkeypatch.setenv("SGLANG_REQ_RUNNING_TIMEOUT", "0")
+    current_time = [100.0]
+    monkeypatch.setattr(omni_scheduler.time, "perf_counter", lambda: current_time[0])
+
+    open_session(scheduler, "active")
+    open_session(scheduler, "waiter")
+    active_unit = enqueue_unit(scheduler, "active", "active-1", [1, 2], 32)
+    running_batch = scheduler.get_next_batch_to_run()
+    assert running_batch is not None and running_batch.reqs == [active_unit.req]
+
+    enqueue_unit(scheduler, "waiter", "waiter-1", [3, 4], 16)
+    assert list(bridge.capacity_waiting_units) == ["waiter-1"]
+
+    current_time[0] = 105.0
+    assert scheduler.recv_requests() == []
+    assert list(bridge.capacity_waiting_units) == ["waiter-1"]
+    assert scheduler.outbox.empty()
+
+    current_time[0] = 111.0
+    assert scheduler.recv_requests() == []
+
+    error = scheduler.outbox.get_nowait()
+    assert (error.request_id, error.type) == ("waiter-1", "error")
+    assert isinstance(error.data, SessionCapacityExhaustedError)
+    assert (
+        str(error.data) == "session_capacity_exhausted: session KV capacity exhausted"
+    )
+    assert scheduler.outbox.empty()
+    assert not bridge.capacity_waiting_units
+    assert "waiter-1" not in bridge.units_by_request_id
+    assert bridge.sessions["waiter"].unit is None

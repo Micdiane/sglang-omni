@@ -7,7 +7,7 @@ import logging
 from array import array
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Literal, Protocol
 
 import torch
 from sglang.srt.managers.io_struct import (
@@ -313,6 +313,7 @@ class SessionUnit:
     # Note (Junnan Li): A deferred payload passes through routing again; the unit is prepared once.
     is_prepared: bool = False
     is_enqueued: bool = False
+    is_waiting_for_capacity: bool = False
     is_opening: bool = False
     is_continuation: bool = False
     waiting_request_id: str | None = None
@@ -322,6 +323,20 @@ class SessionUnit:
     prompt_length: int = 0
     # note (bianyutong): A draft borrows the session's KV record and hands it back on completion or preemption.
     is_draft: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class SessionCapacityCheck:
+    decision: Literal["admit", "wait", "reject"]
+    message: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class CapacityWaitingUnit:
+    payload: StagePayload
+    pending_stream_done: bool
+    request_data: SGLangARRequestData
+    wait_start_time: float
 
 
 @dataclass(kw_only=True)
@@ -354,6 +369,7 @@ class ARSessionBridge:
         self.draft_kv = draft_kv
         self.sessions: dict[str, BridgeSession] = {}
         self.units_by_request_id: dict[str, SessionUnit] = {}
+        self.capacity_waiting_units: dict[str, CapacityWaitingUnit] = {}
         self.cancelling_request_id: str | None = None
 
     def drain(self) -> None:
@@ -756,8 +772,10 @@ class ARSessionBridge:
         )
 
     def release_append_unit(self, request_id: str) -> None:
+        self.capacity_waiting_units.pop(request_id, None)
         unit = self.units_by_request_id.pop(request_id, None)
         if unit is not None:
+            unit.is_waiting_for_capacity = False
             self.adapter.on_abort(unit.session_identity, unit)
             streaming_session = self.bridge_scheduler.session_controller.get(
                 unit.session_identity.id
@@ -923,9 +941,55 @@ class ARSessionBridge:
             drafts.append((payload, request_data))
         return drafts
 
-    def check_session_capacity(
-        self, request_id: str, request_data: SGLangARRequestData | None = None
-    ) -> str | None:
+    def has_waiting_capacity_units(
+        self, *, excluding_request_id: str | None = None
+    ) -> bool:
+        if excluding_request_id is None:
+            return bool(self.capacity_waiting_units)
+        else:
+            return any(
+                request_id != excluding_request_id
+                for request_id in self.capacity_waiting_units
+            )
+
+    def wait_for_capacity(
+        self,
+        request_id: str,
+        *,
+        payload: StagePayload,
+        pending_stream_done: bool,
+        request_data: SGLangARRequestData,
+        wait_start_time: float,
+    ) -> None:
+        unit = self.units_by_request_id[request_id]
+        unit.is_waiting_for_capacity = True
+        self.capacity_waiting_units[request_id] = CapacityWaitingUnit(
+            payload=payload,
+            pending_stream_done=pending_stream_done,
+            request_data=request_data,
+            wait_start_time=wait_start_time,
+        )
+        logger.debug(
+            f"Session {unit.session_identity.id}: queuing request {request_id} "
+            "for KV capacity"
+        )
+
+    def pop_capacity_waiting_unit(self, request_id: str) -> CapacityWaitingUnit | None:
+        waiting_unit = self.capacity_waiting_units.pop(request_id, None)
+        unit = self.units_by_request_id.get(request_id)
+        if unit is not None:
+            unit.is_waiting_for_capacity = False
+        else:
+            pass
+        return waiting_unit
+
+    def evaluate_session_capacity(
+        self,
+        request_id: str,
+        request_data: SGLangARRequestData | None = None,
+        *,
+        allow_queue_bypass: bool = False,
+    ) -> SessionCapacityCheck:
         unit = self.units_by_request_id[request_id]
         session_request = unit.session_request
         assert (
@@ -938,6 +1002,7 @@ class ARSessionBridge:
         free_request_slots = self.bridge_scheduler.req_to_token_pool.free_slots
         unallocated_request_count = sum(
             active_append_unit is not unit
+            and not active_append_unit.is_waiting_for_capacity
             and active_append_unit.session_request is not None
             and not active_append_unit.session_request.kv.holds_kv
             and active_append_unit.session_identity.id not in records
@@ -949,15 +1014,61 @@ class ARSessionBridge:
             <= unallocated_request_count
             + REQUEST_TO_TOKEN_SLOTS_RESERVED_FOR_RETAINED_KV
         ):
-            capacity_message = (
-                "session request-to-token slots exhausted "
-                "(one slot kept for a session that already holds KV)"
+            return SessionCapacityCheck(
+                decision="reject",
+                message=(
+                    "session request-to-token slots exhausted "
+                    "(one slot kept for a session that already holds KV)"
+                ),
             )
         else:
-            allocator = self.bridge_scheduler.token_to_kv_pool_allocator
-            output_token_budget = int(
-                session_request.sampling_params.max_new_tokens or 0
-            )
+            pass
+        allocator = self.bridge_scheduler.token_to_kv_pool_allocator
+        output_token_budget = int(
+            session_request.sampling_params.max_new_tokens or 0
+        )
+        required_kv_slots = additional_kv_slots(
+            len(session_request.origin_input_ids)
+            + output_token_budget
+            + self.speculative_reserve_tokens,
+            retained_kv_tokens,
+            allocator.page_size,
+        )
+        reserved_kv_slots = 0
+        for active_append_unit in self.units_by_request_id.values():
+            if (
+                active_append_unit is unit
+                or active_append_unit.is_waiting_for_capacity
+                or active_append_unit.session_request is None
+            ):
+                continue
+            else:
+                active_session_request = active_append_unit.session_request
+                active_record = records.get(active_append_unit.session_identity.id)
+                # note (0xtoward): Pending units have not taken their slot's KV yet.
+                allocated_kv_tokens = active_session_request.kv.kv_allocated_len + (
+                    active_record.kv_allocated_len
+                    if active_record is not None
+                    and not active_session_request.kv.holds_kv
+                    else 0
+                )
+                reserved_kv_slots += additional_kv_slots(
+                    len(active_session_request.origin_input_ids)
+                    + int(
+                        active_session_request.sampling_params.max_new_tokens or 0
+                    )
+                    + self.speculative_reserve_tokens,
+                    allocated_kv_tokens,
+                    allocator.page_size,
+                )
+        available_kv_slots = allocator.available_size() + cache.evictable_size()
+        if (
+            required_kv_slots + reserved_kv_slots > available_kv_slots
+            and request_data is not None
+            and not unit.is_draft
+        ):
+            # note (bianyutong): The draft goes before the input is refused; a check without the request data judges the input as it is.
+            unit.prompt_length -= self.adapter.drop_draft(request_data)
             required_kv_slots = additional_kv_slots(
                 len(session_request.origin_input_ids)
                 + output_token_budget
@@ -965,54 +1076,42 @@ class ARSessionBridge:
                 retained_kv_tokens,
                 allocator.page_size,
             )
-            reserved_kv_slots = 0
-            for active_append_unit in self.units_by_request_id.values():
-                if (
-                    active_append_unit is unit
-                    or active_append_unit.session_request is None
-                ):
-                    continue
-                else:
-                    active_session_request = active_append_unit.session_request
-                    active_record = records.get(active_append_unit.session_identity.id)
-                    # note (0xtoward): Pending units have not taken their slot's KV yet.
-                    allocated_kv_tokens = active_session_request.kv.kv_allocated_len + (
-                        active_record.kv_allocated_len
-                        if active_record is not None
-                        and not active_session_request.kv.holds_kv
-                        else 0
-                    )
-                    reserved_kv_slots += additional_kv_slots(
-                        len(active_session_request.origin_input_ids)
-                        + int(
-                            active_session_request.sampling_params.max_new_tokens or 0
-                        )
-                        + self.speculative_reserve_tokens,
-                        allocated_kv_tokens,
-                        allocator.page_size,
-                    )
-            available_kv_slots = allocator.available_size() + cache.evictable_size()
-            if (
-                required_kv_slots + reserved_kv_slots > available_kv_slots
-                and request_data is not None
-                and not unit.is_draft
-            ):
-                # note (bianyutong): The draft goes before the input is refused; a check without the request data judges the input as it is.
-                unit.prompt_length -= self.adapter.drop_draft(request_data)
-                required_kv_slots = additional_kv_slots(
-                    len(session_request.origin_input_ids)
-                    + output_token_budget
-                    + self.speculative_reserve_tokens,
-                    retained_kv_tokens,
-                    allocator.page_size,
+        else:
+            pass
+        if required_kv_slots > available_kv_slots:
+            return SessionCapacityCheck(
+                decision="reject",
+                message="session KV capacity exhausted",
+            )
+        elif required_kv_slots + reserved_kv_slots > available_kv_slots:
+            if unit.is_draft:
+                return SessionCapacityCheck(
+                    decision="reject",
+                    message="session KV capacity exhausted",
                 )
             else:
-                pass
-            if required_kv_slots + reserved_kv_slots > available_kv_slots:
-                capacity_message = "session KV capacity exhausted"
-            else:
-                capacity_message = None
-        return capacity_message
+                return SessionCapacityCheck(
+                    decision="wait",
+                    message="session KV capacity exhausted",
+                )
+        elif (
+            not allow_queue_bypass
+            and not unit.is_draft
+            and required_kv_slots > 0
+            and self.has_waiting_capacity_units(excluding_request_id=request_id)
+        ):
+            # note (xidianechen): Keep FIFO order behind earlier capacity-waiting units so smaller arrivals cannot starve them.
+            return SessionCapacityCheck(
+                decision="wait",
+                message="session KV capacity exhausted",
+            )
+        else:
+            return SessionCapacityCheck(decision="admit")
+
+    def check_session_capacity(
+        self, request_id: str, request_data: SGLangARRequestData | None = None
+    ) -> str | None:
+        return self.evaluate_session_capacity(request_id, request_data).message
 
     def count_row_reusing_requests(
         self, waiting_queue: IndexedReqList, free_request_rows: int
@@ -1071,8 +1170,10 @@ class ARSessionBridge:
     def complete(
         self, request_id: str, request_data: SGLangARRequestData | None = None
     ) -> None:
+        self.capacity_waiting_units.pop(request_id, None)
         unit = self.units_by_request_id.pop(request_id, None)
         if unit is not None:
+            unit.is_waiting_for_capacity = False
             recorder = get_recorder()
             if recorder.is_active():
                 record = self.bridge_scheduler.tree_cache.session_records().get(

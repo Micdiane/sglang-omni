@@ -106,7 +106,10 @@ from sglang_omni.scheduling.omni_scheduler import (
     PendingDecode,
 )
 from sglang_omni.scheduling.pd_scheduler import OmniPrefillScheduler
-from sglang_omni.scheduling.sglang_backend.ar_session import ARSessionAdapter
+from sglang_omni.scheduling.sglang_backend.ar_session import (
+    ARSessionAdapter,
+    SessionCapacityCheck,
+)
 from sglang_omni.scheduling.sglang_backend.request_data import SGLangARRequestData
 from sglang_omni.scheduling.simple_scheduler import SimpleScheduler
 from sglang_omni.scheduling.stage_cache import StageOutputCache
@@ -1485,8 +1488,11 @@ def test_enqueue_built_request_admits_an_empty_session_append_with_history(
     scheduler.session_bridge = SimpleNamespace(
         sessions={},
         units_by_request_id={"req-append": unit},
+        capacity_waiting_units={},
         create_session_request=create_session_request,
-        check_session_capacity=lambda request_id, request_data: None,
+        evaluate_session_capacity=lambda request_id, request_data: SessionCapacityCheck(
+            decision="admit"
+        ),
     )
 
     OmniScheduler.enqueue_built_request(
@@ -1516,7 +1522,9 @@ def test_batch_selection_ends_the_session_unit_the_prefill_budget_refused(
     scheduler.enable_plain_fallback = False
     scheduler.running_batch = ScheduleBatch(reqs=[], batch_is_full=False)
     scheduler.last_batch = None
-    scheduler.session_bridge = SimpleNamespace(sessions={}, units_by_request_id={})
+    scheduler.session_bridge = SimpleNamespace(
+        sessions={}, units_by_request_id={}, capacity_waiting_units={}
+    )
     scheduler.waiting_queue = [
         SimpleNamespace(
             rid=request_id,
@@ -1576,8 +1584,11 @@ def test_enqueue_built_request_reports_a_full_session_capacity_as_overload(
                 waiting_request_id=None,
             )
         },
+        capacity_waiting_units={},
         create_session_request=create_session_request,
-        check_session_capacity=lambda request_id, request_data: capacity_message,
+        evaluate_session_capacity=lambda request_id, request_data: SessionCapacityCheck(
+            decision="reject", message=capacity_message
+        ),
         release_append_unit=released.append,
     )
 
@@ -5046,7 +5057,10 @@ def test_off_thread_abort_lands_on_every_tp_rank_in_one_pass(
         scheduler.scheduler_thread_id = threading.get_ident()
         if has_session_bridge:
             scheduler.session_bridge = SimpleNamespace(
-                sessions={}, cancelling_request_id=None, units_by_request_id={}
+                sessions={},
+                cancelling_request_id=None,
+                units_by_request_id={},
+                capacity_waiting_units={},
             )
         else:
             pass

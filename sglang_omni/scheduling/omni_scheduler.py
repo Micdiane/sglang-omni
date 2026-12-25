@@ -258,6 +258,7 @@ class RequestTimeoutAbort:
 
     rid: str
     abort_message: str
+    error: Exception | None = None
 
 
 @dataclass(slots=True)
@@ -1604,6 +1605,27 @@ class OmniScheduler(Generic[RequestDataT]):
                     )
                 else:
                     pass
+            bridge = self.session_bridge
+            if bridge is not None:
+                for request_id, waiting_unit in bridge.capacity_waiting_units.items():
+                    if 0 < waiting_unit.wait_start_time < waiting_deadline:
+                        capacity_error_message = (
+                            f"{SessionCapacityExhaustedError.CODE}: "
+                            "session KV capacity exhausted"
+                        )
+                        timeout_aborts.append(
+                            RequestTimeoutAbort(
+                                rid=request_id,
+                                abort_message=capacity_error_message,
+                                error=SessionCapacityExhaustedError(
+                                    capacity_error_message
+                                ),
+                            )
+                        )
+                    else:
+                        pass
+            else:
+                pass
         else:
             pass
         running_timeout_s = envs.SGLANG_REQ_RUNNING_TIMEOUT.get()
@@ -1704,9 +1726,12 @@ class OmniScheduler(Generic[RequestDataT]):
                     continue
                 else:
                     pass
-                self.emit_request_error(
-                    timeout_abort.rid, RuntimeError(timeout_abort.abort_message)
+                timeout_error = (
+                    timeout_abort.error
+                    if timeout_abort.error is not None
+                    else RuntimeError(timeout_abort.abort_message)
                 )
+                self.emit_request_error(timeout_abort.rid, timeout_error)
                 if self.tp_size > 1:
                     self.inbox.put(
                         IncomingMessage(request_id=timeout_abort.rid, type="abort")
@@ -1886,6 +1911,7 @@ class OmniScheduler(Generic[RequestDataT]):
         recv_reqs = ordinary_payloads
         self.drain_request_admission_results()
         self.drain_request_build_results()
+        self.drain_session_capacity_queue()
         recv_reqs, rejected = self.stage_request_build_payloads(recv_reqs)
         for payload in rejected:
             self.reject_queue_full(payload)
@@ -2001,6 +2027,7 @@ class OmniScheduler(Generic[RequestDataT]):
         else:
             pass
         if self.session_bridge is not None:
+            self.drain_session_capacity_queue()
             # note (bianyutong): Drafts start after this pass's inputs, so a session whose next input already arrived runs none.
             for draft_payload, draft_request_data in self.session_bridge.start_drafts():
                 self.enqueue_built_request(draft_payload, False, draft_request_data)
@@ -2170,12 +2197,17 @@ class OmniScheduler(Generic[RequestDataT]):
         )
 
     def queued_admission_count(self) -> int:
+        bridge = self.session_bridge
+        capacity_waiting_count = (
+            len(bridge.capacity_waiting_units) if bridge is not None else 0
+        )
         return (
             len(self.waiting_queue)
             + self.pending_build_count()
             + len(self.pending_request_admissions)
             + len(self.backlogged_request_build_payloads)
             + len(self.deferred_request_payloads)
+            + capacity_waiting_count
         )
 
     def waiting_queue_is_full(self) -> bool:
@@ -2460,6 +2492,58 @@ class OmniScheduler(Generic[RequestDataT]):
                     request_admission_lock_held=True,
                 )
 
+    def drain_session_capacity_queue(
+        self, *, request_admission_lock_held: bool = False
+    ) -> None:
+        bridge = self.session_bridge
+        if bridge is None or not bridge.capacity_waiting_units:
+            return
+        else:
+            pass
+        def pop_waiting_unit(waiting_request_id: str) -> None:
+            if request_admission_lock_held:
+                bridge.pop_capacity_waiting_unit(waiting_request_id)
+            else:
+                with self.request_admission_lock:
+                    bridge.pop_capacity_waiting_unit(waiting_request_id)
+
+        blocked_by_head = False
+        for request_id in list(bridge.capacity_waiting_units):
+            waiting_unit = bridge.capacity_waiting_units.get(request_id)
+            if waiting_unit is None:
+                continue
+            elif request_id in self.aborted_request_ids:
+                pop_waiting_unit(request_id)
+                bridge.release_append_unit(request_id)
+                continue
+            else:
+                pass
+            capacity_check = bridge.evaluate_session_capacity(
+                request_id,
+                allow_queue_bypass=not blocked_by_head,
+            )
+            if capacity_check.decision == "reject":
+                pop_waiting_unit(request_id)
+                self.emit_request_error(
+                    request_id,
+                    SessionCapacityExhaustedError(
+                        f"{SessionCapacityExhaustedError.CODE}: "
+                        f"{capacity_check.message}"
+                    ),
+                )
+                bridge.release_append_unit(request_id)
+                self.abort(request_id)
+            elif capacity_check.decision == "admit" and not blocked_by_head:
+                pop_waiting_unit(request_id)
+                self.enqueue_validated_request(
+                    waiting_unit.payload,
+                    waiting_unit.pending_stream_done,
+                    waiting_unit.request_data,
+                    request_admission_lock_held=request_admission_lock_held,
+                )
+            else:
+                blocked_by_head = True
+
     def enqueue_built_request(
         self,
         payload: StagePayload,
@@ -2474,6 +2558,9 @@ class OmniScheduler(Generic[RequestDataT]):
         if session_unit is not None:
             bridge = self.session_bridge
             assert bridge is not None
+            self.drain_session_capacity_queue(
+                request_admission_lock_held=request_admission_lock_held
+            )
             try:
                 bridge.create_session_request(payload, req_data)
             except ValueError as exc:
@@ -2540,20 +2627,24 @@ class OmniScheduler(Generic[RequestDataT]):
         else:
             pass
         session_unit = self.active_session_unit(req_id)
+        should_wait_for_session_capacity = False
         if session_unit is not None:
             bridge = self.session_bridge
             assert bridge is not None
-            capacity_message = bridge.check_session_capacity(req_id, req_data)
-            if capacity_message is not None:
+            capacity_check = bridge.evaluate_session_capacity(req_id, req_data)
+            if capacity_check.decision == "reject":
                 self.emit_request_error(
                     req_id,
                     SessionCapacityExhaustedError(
-                        f"{SessionCapacityExhaustedError.CODE}: {capacity_message}"
+                        f"{SessionCapacityExhaustedError.CODE}: "
+                        f"{capacity_check.message}"
                     ),
                 )
                 bridge.release_append_unit(req_id)
                 self.abort(req_id)
                 return
+            elif capacity_check.decision == "wait":
+                should_wait_for_session_capacity = True
             else:
                 pass
         else:
@@ -2585,6 +2676,71 @@ class OmniScheduler(Generic[RequestDataT]):
             return
         else:
             pass
+        if should_wait_for_session_capacity:
+            bridge = self.session_bridge
+            assert bridge is not None
+
+            def park_for_capacity_if_live() -> None:
+                if req_id in self.aborted_request_ids:
+                    return
+                else:
+                    pass
+                request_rows = self.built_request_rows(req_data)
+                if (
+                    self.max_queued_requests is not None
+                    and len(self.waiting_queue)
+                    + len(bridge.capacity_waiting_units)
+                    + len(request_rows)
+                    > self.max_queued_requests
+                ):
+                    waiting_count = len(self.waiting_queue) + len(
+                        bridge.capacity_waiting_units
+                    )
+                    logger.warning(
+                        f"Rejecting request {req_id}: waiting queue is full "
+                        f"(max_queued_requests={self.max_queued_requests}, "
+                        f"waiting={waiting_count})"
+                    )
+                    self.emit_request_error(req_id, QueueFullError())
+                    bridge.release_append_unit(req_id)
+                    self.abort(req_id)
+                    return
+                else:
+                    pass
+                bridge.wait_for_capacity(
+                    req_id,
+                    payload=payload,
+                    pending_stream_done=pending_stream_done,
+                    request_data=req_data,
+                    wait_start_time=time.perf_counter(),
+                )
+
+            if request_admission_lock_held:
+                park_for_capacity_if_live()
+            else:
+                with self.request_admission_lock:
+                    park_for_capacity_if_live()
+            return
+        else:
+            pass
+        self.enqueue_validated_request(
+            payload,
+            pending_stream_done,
+            req_data,
+            request_admission_lock_held=request_admission_lock_held,
+        )
+
+    def enqueue_validated_request(
+        self,
+        payload: StagePayload,
+        pending_stream_done: bool,
+        req_data: RequestDataT | SGLangARRequestData,
+        *,
+        request_admission_lock_held: bool = False,
+    ) -> None:
+        req = req_data.req
+        req_id = req.rid
+        beam_search = req_data.beam_search
         self.initialize_request_stream_state(req_data, payload)
         ingress = self.pending_stream_ingress.pop(req_id, None)
         if ingress is not None:
@@ -3106,6 +3262,7 @@ class OmniScheduler(Generic[RequestDataT]):
 
     def get_next_batch_to_run(self) -> ScheduleBatch | None:
         """Keep batch ownership in Omni while borrowing native batch selection."""
+        self.drain_session_capacity_queue()
         for attempt in range(2 if self.enable_plain_fallback else 1):
             if self.enable_plain_fallback:
                 with self.request_admission_lock:
@@ -5689,6 +5846,11 @@ class OmniScheduler(Generic[RequestDataT]):
                     request_ids.add(self.request_id_for_row(rid))
                 else:
                     pass
+            bridge = self.session_bridge
+            if bridge is not None and bridge.capacity_waiting_units:
+                request_ids.update(bridge.capacity_waiting_units.keys())
+            else:
+                pass
         # note (Richard Wang): a request whose build waits for upstream chunks
         # is owned here too, so abort all and the active request check see it.
         request_ids.update(list(self.deferred_request_payloads))
