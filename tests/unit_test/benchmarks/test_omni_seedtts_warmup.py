@@ -4,11 +4,15 @@
 import argparse
 import asyncio
 import base64
+import builtins
 import io
 import json
+import os
+import threading
 import wave
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Protocol
 from unittest.mock import AsyncMock, Mock
 
@@ -16,6 +20,7 @@ import aiohttp
 import pytest
 
 from benchmarks.benchmarker import run as benchmark_run
+from benchmarks.benchmarker import runner as runner_module
 from benchmarks.benchmarker import speech
 from benchmarks.benchmarker.options import (
     RunOptions,
@@ -755,3 +760,131 @@ def test_a_talker_option_is_refused_for_another_family(
             "tts/seedtts-en",
             RunOptions(model="m", talker=benchmark.TalkerOptions(voice_clone=True)),
         )
+
+
+@pytest.mark.asyncio
+async def test_omni_wav_saving_does_not_inflate_latency_or_wall_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WAV writing in omni_seedtts used to run synchronously before latency_s was recorded, inflating latency_s past RTF times audio duration and extending wall_clock_s."""
+    measured = tmp_path / "measured.lst"
+    measured.write_text(
+        "s0|reference|ref.wav|First sentence\ns1|reference|ref.wav|Second sentence\n"
+    )
+    output_dir = tmp_path / "results"
+    audio_dir = os.path.abspath(str(output_dir / "audio"))
+    clock_seconds = 50.0
+    clock_lock = threading.Lock()
+    runner_clock_calls = 0
+    wall_clock_recorded = asyncio.Event()
+    write_started = threading.Event()
+    release_writes = threading.Event()
+    event_loop_thread_id = threading.get_ident()
+    write_thread_ids: list[int] = []
+    real_open = builtins.open
+
+    def read_omni_clock() -> float:
+        with clock_lock:
+            return clock_seconds
+
+    def read_runner_clock() -> float:
+        nonlocal runner_clock_calls
+        runner_clock_calls += 1
+        if runner_clock_calls == 2:
+            wall_clock_recorded.set()
+        else:
+            pass
+        with clock_lock:
+            return clock_seconds
+
+    def slow_open(
+        file_path: str | os.PathLike[str],
+        mode: str = "r",
+        *,
+        newline: str | None = None,
+        encoding: str | None = None,
+    ) -> io.IOBase:
+        nonlocal clock_seconds
+        if (
+            "w" in mode
+            and os.path.dirname(os.path.abspath(os.fspath(file_path))) == audio_dir
+        ):
+            write_thread_ids.append(threading.get_ident())
+            write_started.set()
+            assert release_writes.wait(timeout=5)
+            with clock_lock:
+                clock_seconds += 5.0
+        else:
+            pass
+        if "b" in mode:
+            return real_open(file_path, mode)
+        else:
+            return real_open(file_path, mode, newline=newline, encoding=encoding)
+
+    async def fake_generate_speech(
+        self: VoiceCloneOmni,
+        session: aiohttp.ClientSession,
+        api_url: str,
+        model_name: str,
+        sample: SampleInput,
+        lang: str,
+        *,
+        speaker: str = "Ethan",
+        max_tokens: int | None = None,
+        temperature: float = 0.7,
+        seed: int | None = None,
+        voice_clone: bool = False,
+        stream: bool = False,
+        system_prompt: str | None = None,
+        chunk_times_out: list[float] | None = None,
+        text_first_time_holder: list[float] | None = None,
+        reference_audio_field: ReferenceAudioField = "audios",
+        reference_audio_data: str | None = None,
+        talker_params: TalkerSamplingParams | None = None,
+    ) -> tuple[bytes, float, dict[str, int]]:
+        nonlocal clock_seconds
+        with clock_lock:
+            clock_seconds += 0.2
+        return wav(), 0.2, {}
+
+    monkeypatch.setattr(
+        benchmark.VoiceCloneOmni, "generate_speech", fake_generate_speech
+    )
+    monkeypatch.setattr(
+        benchmark, "time", SimpleNamespace(perf_counter=read_omni_clock)
+    )
+    monkeypatch.setattr(
+        runner_module, "time", SimpleNamespace(perf_counter=read_runner_clock)
+    )
+    monkeypatch.setattr(tts_tasks, "open", slow_open, raising=False)
+    monkeypatch.setattr(benchmark, "open", slow_open, raising=False)
+
+    config = benchmark.OmniSeedttsBenchmarkConfig(
+        model="test",
+        meta=str(measured),
+        warmup=0,
+        max_concurrency=1,
+        disable_tqdm=True,
+        output_dir=str(output_dir),
+    )
+    task = asyncio.create_task(benchmark.run_omni_seedtts_benchmark(config))
+    try:
+        await asyncio.wait_for(wall_clock_recorded.wait(), timeout=5)
+        assert await asyncio.to_thread(write_started.wait, 5)
+        assert not task.done()
+    finally:
+        release_writes.set()
+    results = await asyncio.wait_for(task, timeout=5)
+
+    assert results["summary"]["wall_clock_s"] == pytest.approx(0.4)
+    assert len(results["per_request"]) == 2
+    assert len(write_thread_ids) == 2
+    assert all(tid != event_loop_thread_id for tid in write_thread_ids)
+    for entry in results["per_request"]:
+        assert entry["is_success"] is True
+        assert entry["latency_s"] == pytest.approx(0.2)
+        assert entry["rtf"] * entry["audio_duration_s"] == pytest.approx(
+            entry["latency_s"]
+        )
+        assert Path(entry["wav_path"]).read_bytes() == wav()

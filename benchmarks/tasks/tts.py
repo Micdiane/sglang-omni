@@ -19,7 +19,9 @@ import logging
 import os
 import time
 import wave
+import weakref
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import AsyncIterator, Literal, Protocol, TypedDict
 from urllib.parse import quote
 
@@ -996,7 +998,10 @@ class VoiceCloneOmni:
 
         if not pcm_chunks or pcm_format is None:
             raise ValueError("No audio chunks received from streaming response")
-        return _build_streaming_wav_bytes(pcm_chunks, pcm_format), usage
+        wav_bytes = await asyncio.to_thread(
+            _build_streaming_wav_bytes, pcm_chunks, pcm_format
+        )
+        return wav_bytes, usage
 
     async def evaluate_sample(
         self,
@@ -1206,6 +1211,69 @@ async def stream_outcome_collector(api_url: str) -> AsyncIterator[AfterSendFn]:
         yield collect
 
 
+@dataclass(frozen=True, kw_only=True)
+class PendingWavWrite:
+    """Audio payload queued for off-loop WAV conversion and disk writing."""
+
+    audio_path: str
+    wav_bytes: bytes | None = None
+    pcm_chunks: list[bytes] | None = None
+    pcm_format: tuple[int, int, int] | None = None
+
+
+def write_wav_artifact(artifact: PendingWavWrite) -> str:
+    if artifact.wav_bytes is not None:
+        wav_bytes = artifact.wav_bytes
+    else:
+        assert artifact.pcm_chunks is not None and artifact.pcm_format is not None
+        wav_bytes = _build_streaming_wav_bytes(artifact.pcm_chunks, artifact.pcm_format)
+    with open(artifact.audio_path, "wb") as audio_file:
+        audio_file.write(wav_bytes)
+    return artifact.audio_path
+
+
+class DeferredAudioWriter:
+    """Stages audio payloads during send_fn and writes WAV files off the event loop in after_send."""
+
+    def __init__(self) -> None:
+        self.pending_by_result_id: dict[
+            int, tuple[PendingWavWrite, weakref.finalize]
+        ] = {}
+
+    def stage(self, result: RequestResult, artifact: PendingWavWrite) -> None:
+        result_key = id(result)
+        # note (xidianechen): warmup results never run after_send, so release staged bytes if the result is collected.
+        finalizer = weakref.finalize(
+            result, self.pending_by_result_id.pop, result_key, None
+        )
+        self.pending_by_result_id[result_key] = (artifact, finalizer)
+
+    async def write(self, result: RequestResult) -> None:
+        entry = self.pending_by_result_id.pop(id(result), None)
+        if entry is None:
+            return
+        else:
+            artifact, finalizer = entry
+            finalizer.detach()
+        result.wav_path = await asyncio.to_thread(write_wav_artifact, artifact)
+
+
+def compose_after_send(
+    first: AfterSendFn | None,
+    second: AfterSendFn | None,
+) -> AfterSendFn | None:
+    if first is None:
+        return second
+    elif second is None:
+        return first
+    else:
+
+        async def combined(result: RequestResult) -> None:
+            await asyncio.gather(first(result), second(result))
+
+        return combined
+
+
 def _parse_pcm_response_format(
     headers: aiohttp.typedefs.LooseHeaders,
 ) -> tuple[int, int, int]:
@@ -1256,46 +1324,57 @@ async def _handle_raw_pcm_streaming_response(
     result: RequestResult,
     start_time: float,
     save_audio_dir: str | None,
-) -> None:
+) -> PendingWavWrite | None:
     pcm_chunks: list[bytes] = []
     chunk_times: list[float] = []
     try:
         pcm_format = _validate_raw_pcm_response_headers(response.headers)
     except ValueError as exc:
         result.error = f"Invalid PCM response headers: {exc}"
-        return
+        return None
     if pcm_format is None:
         content_type = response.headers.get("Content-Type")
         result.error = f"Expected audio/pcm streaming response, got {content_type!r}"
-        return
+        return None
+    else:
+        pass
 
     async for chunk, chunk_time in _iter_response_http_chunks(response):
         if not chunk:
             continue
+        else:
+            pass
         if not chunk_times:
             result.audio_ttfp_s = chunk_time - start_time
             result.first_audio_payload_bytes = len(chunk)
+        else:
+            pass
         chunk_times.append(chunk_time)
         pcm_chunks.append(bytes(chunk))
 
+    elapsed_s = time.perf_counter() - start_time
     if chunk_times:
         result.inter_chunk_s = [
             now - prev for prev, now in zip(chunk_times, chunk_times[1:])
         ]
+    else:
+        pass
     result.audio_chunk_count = len(pcm_chunks)
-    pcm_bytes = b"".join(pcm_chunks)
+    total_pcm_bytes = sum(len(chunk) for chunk in pcm_chunks)
     sample_rate, num_channels, sample_width = pcm_format
     bytes_per_second = sample_rate * num_channels * sample_width
     block_align = num_channels * sample_width
-    if not pcm_bytes or bytes_per_second <= 0:
-        result.error = f"Empty or invalid PCM response ({len(pcm_bytes)} bytes)"
-        return
-    if len(pcm_bytes) % block_align != 0:
+    if not total_pcm_bytes or bytes_per_second <= 0:
+        result.error = f"Empty or invalid PCM response ({total_pcm_bytes} bytes)"
+        return None
+    elif total_pcm_bytes % block_align != 0:
         result.error = (
             "PCM response ended with a partial audio frame "
-            f"(bytes={len(pcm_bytes)}, block_align={block_align})"
+            f"(bytes={total_pcm_bytes}, block_align={block_align})"
         )
-        return
+        return None
+    else:
+        pass
 
     result.chunk_audio_duration_s = [
         len(chunk) / bytes_per_second for chunk in pcm_chunks
@@ -1304,15 +1383,18 @@ async def _handle_raw_pcm_streaming_response(
         chunk_times,
         result.chunk_audio_duration_s,
     )
-    result.audio_duration_s = len(pcm_bytes) / bytes_per_second
-    elapsed = time.perf_counter() - start_time
-    result.rtf = elapsed / result.audio_duration_s
+    result.audio_duration_s = total_pcm_bytes / bytes_per_second
+    result.latency_s = elapsed_s
+    result.rtf = elapsed_s / result.audio_duration_s
     result.is_success = True
     if save_audio_dir:
-        audio_path = os.path.join(save_audio_dir, f"{result.request_id}.wav")
-        with open(audio_path, "wb") as fh:
-            fh.write(_build_streaming_wav_bytes(pcm_chunks, pcm_format))
-        result.wav_path = audio_path
+        return PendingWavWrite(
+            audio_path=os.path.join(save_audio_dir, f"{result.request_id}.wav"),
+            pcm_chunks=pcm_chunks,
+            pcm_format=pcm_format,
+        )
+    else:
+        return None
 
 
 async def _handle_non_streaming_response(
@@ -1320,22 +1402,25 @@ async def _handle_non_streaming_response(
     result: RequestResult,
     start_time: float,
     save_audio_dir: str | None,
-) -> None:
+) -> PendingWavWrite | None:
     audio_bytes = await response.read()
+    elapsed_s = time.perf_counter() - start_time
     result.audio_duration_s = get_wav_duration(audio_bytes)
-    elapsed = time.perf_counter() - start_time
     if result.audio_duration_s > 0:
         result.is_success = True
-        result.rtf = elapsed / result.audio_duration_s
+        result.latency_s = elapsed_s
+        result.rtf = elapsed_s / result.audio_duration_s
     else:
         result.error = f"Empty or invalid audio response ({len(audio_bytes)} bytes)"
-        return
+        return None
     _parse_response_headers(result, response.headers)
     if save_audio_dir and audio_bytes:
-        audio_path = os.path.join(save_audio_dir, f"{result.request_id}.wav")
-        with open(audio_path, "wb") as fh:
-            fh.write(audio_bytes)
-        result.wav_path = audio_path
+        return PendingWavWrite(
+            audio_path=os.path.join(save_audio_dir, f"{result.request_id}.wav"),
+            wav_bytes=audio_bytes,
+        )
+    else:
+        return None
 
 
 def _collect_chat_streaming_audio(
@@ -1435,6 +1520,7 @@ def make_tts_send_fn(
     task_type: str | None = None,
     instructions: str | None = None,
     save_audio_dir: str | None = None,
+    audio_writer: DeferredAudioWriter | None = None,
     **gen_kwargs,
 ) -> SendFn:
     """Return a *send_fn(session, sample) -> RequestResult* for the runner."""
@@ -1460,13 +1546,14 @@ def make_tts_send_fn(
             instructions=instructions,
             **gen_kwargs,
         )
+        pending_write: PendingWavWrite | None = None
         start_time = time.perf_counter()
         try:
             async with session.post(api_url, json=payload) as response:
                 if response.status != 200:
                     result.error = f"HTTP {response.status}: {await response.text()}"
                 elif stream:
-                    await _handle_raw_pcm_streaming_response(
+                    pending_write = await _handle_raw_pcm_streaming_response(
                         response, result, start_time, save_audio_dir
                     )
                     result.speech_outcome_id = response.headers.get(
@@ -1476,13 +1563,25 @@ def make_tts_send_fn(
                         "X-SGLang-Omni-Worker", ""
                     )
                 else:
-                    await _handle_non_streaming_response(
+                    pending_write = await _handle_non_streaming_response(
                         response, result, start_time, save_audio_dir
                     )
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             result.error = str(exc)
         finally:
-            result.latency_s = time.perf_counter() - start_time
+            if not result.is_success:
+                result.latency_s = time.perf_counter() - start_time
+            else:
+                pass
+        if pending_write is not None:
+            if audio_writer is not None:
+                audio_writer.stage(result, pending_write)
+            else:
+                result.wav_path = await asyncio.to_thread(
+                    write_wav_artifact, pending_write
+                )
+        else:
+            pass
         return result
 
     return send_fn

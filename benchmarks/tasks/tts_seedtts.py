@@ -50,7 +50,9 @@ from benchmarks.tasks.asr import (
 )
 from benchmarks.tasks.tts import (
     MOSS_TTS_TOKEN_COUNT_AUTO,
+    DeferredAudioWriter,
     build_base_url,
+    compose_after_send,
     make_tts_send_fn,
     preload_reference_audio,
     run_seedtts_transcribe,
@@ -468,6 +470,7 @@ async def run_tts_seedtts_benchmark(
         os.makedirs(save_audio_dir, exist_ok=True)
     else:
         os.makedirs(config.output_dir, exist_ok=True)
+    audio_writer = DeferredAudioWriter() if save_audio_dir is not None else None
 
     generation_kwargs = _build_generation_kwargs(config)
     common_send_kwargs = dict(
@@ -481,6 +484,7 @@ async def run_tts_seedtts_benchmark(
         task_type=config.task_type,
         instructions=config.instructions,
         save_audio_dir=save_audio_dir,
+        audio_writer=audio_writer,
     )
     if config.subtalker_dosample_ratio is None:
         send_fn = make_tts_send_fn(
@@ -506,12 +510,17 @@ async def run_tts_seedtts_benchmark(
         if config.server_process_id is not None
         else None
     )
+    if config.stream and config.collect_stream_outcomes:
+        collector = stream_outcome_collector(api_url)
+    else:
+        collector = nullcontext(None)
     try:
-        if config.stream and config.collect_stream_outcomes:
-            async with stream_outcome_collector(api_url) as collect:
-                outputs = await runner.run(samples, send_fn, after_send=collect)
-        else:
-            outputs = await runner.run(samples, send_fn)
+        async with collector as outcome_after_send:
+            after_send = compose_after_send(
+                outcome_after_send,
+                audio_writer.write if audio_writer is not None else None,
+            )
+            outputs = await runner.run(samples, send_fn, after_send=after_send)
     finally:
         resources = monitor.stop() if monitor is not None else None
         if memory_monitor is not None:
@@ -588,6 +597,7 @@ async def run_tts_mixture_benchmark(
     else:
         save_audio_dir = None
         os.makedirs(config.output_dir, exist_ok=True)
+    audio_writer = DeferredAudioWriter() if save_audio_dir is not None else None
     generation_kwargs = _build_generation_kwargs(config)
     common_send_kwargs = dict(
         initial_codec_chunk_frames=config.initial_codec_chunk_frames,
@@ -598,6 +608,7 @@ async def run_tts_mixture_benchmark(
         task_type=config.task_type,
         instructions=config.instructions,
         save_audio_dir=save_audio_dir,
+        audio_writer=audio_writer,
     )
     send_fns: dict[RequestClass, SendFn] = {
         "non_streaming": make_tts_send_fn(
@@ -634,7 +645,11 @@ async def run_tts_mixture_benchmark(
         collector = nullcontext(None)
     monitor = ResourceMonitor().start() if config.measure_gpu_memory else None
     try:
-        async with collector as after_send:
+        async with collector as outcome_after_send:
+            after_send = compose_after_send(
+                outcome_after_send,
+                audio_writer.write if audio_writer is not None else None,
+            )
             run = await run_fixed_duration(
                 groups,
                 samples,

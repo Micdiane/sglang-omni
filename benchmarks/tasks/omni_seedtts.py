@@ -36,6 +36,8 @@ from benchmarks.tasks.asr import (
     QWEN3_ASR_MODEL_PATH,
 )
 from benchmarks.tasks.tts import (
+    DeferredAudioWriter,
+    PendingWavWrite,
     ReferenceAudioField,
     TalkerSamplingParams,
     VoiceCloneOmni,
@@ -45,6 +47,7 @@ from benchmarks.tasks.tts import (
     save_generated_audio_metadata,
     save_speed_results,
     talker_sampling_params,
+    write_wav_artifact,
 )
 
 logger = logging.getLogger(__name__)
@@ -204,6 +207,7 @@ def make_send_fn(
     save_audio_dir: str,
     system_prompt: str | None = None,
     reference_audio_field: ReferenceAudioField = "audios",
+    audio_writer: DeferredAudioWriter | None = None,
 ) -> SendFn:
     """Return a SendFn that calls the Omni chat API and saves WAV."""
     task = VoiceCloneOmni()
@@ -217,6 +221,8 @@ def make_send_fn(
         )
         chunk_times: list[float] = []
         text_first_time_holder: list[float] = []
+        completed_latency_s: float | None = None
+        pending_write: PendingWavWrite | None = None
         start_time = time.perf_counter()
         try:
             wav_bytes, _, usage = await task.generate_speech(
@@ -238,17 +244,19 @@ def make_send_fn(
                 chunk_times_out=chunk_times if stream else None,
                 text_first_time_holder=text_first_time_holder if stream else None,
             )
+            completed_latency_s = time.perf_counter() - start_time
             result.audio_duration_s = get_wav_duration(wav_bytes)
-            elapsed = time.perf_counter() - start_time
             if result.audio_duration_s > 0:
                 result.is_success = True
-                result.rtf = elapsed / result.audio_duration_s
+                result.rtf = completed_latency_s / result.audio_duration_s
             else:
                 result.error = f"Invalid audio ({len(wav_bytes)} bytes)"
 
             if usage:
                 result.prompt_tokens = usage.get("prompt_tokens", 0)
                 result.completion_tokens = usage.get("completion_tokens", 0)
+            else:
+                pass
 
             # note (Chenyang): engine_time_s should be the time taken by
             # the engine. Current omni chat completions has no X-Engine-Time
@@ -256,14 +264,19 @@ def make_send_fn(
             # This shall largely affect the results at high concurrency,
             # since the wait time is included in the request elapsed time.
 
-            result.engine_time_s = elapsed
+            result.engine_time_s = completed_latency_s
             if result.completion_tokens > 0 and result.engine_time_s > 0:
                 result.tok_per_s = result.completion_tokens / result.engine_time_s
+            else:
+                pass
 
-            wav_path = os.path.join(save_audio_dir, f"{result.request_id}.wav")
-            with open(wav_path, "wb") as f:
-                f.write(wav_bytes)
-            result.wav_path = wav_path
+            if save_audio_dir:
+                pending_write = PendingWavWrite(
+                    audio_path=os.path.join(save_audio_dir, f"{result.request_id}.wav"),
+                    wav_bytes=wav_bytes,
+                )
+            else:
+                pass
 
             if chunk_times:
                 result.audio_ttfp_s = chunk_times[0] - start_time
@@ -271,12 +284,28 @@ def make_send_fn(
                     chunk_times[i + 1] - chunk_times[i]
                     for i in range(len(chunk_times) - 1)
                 ]
+            else:
+                pass
             if text_first_time_holder:
                 result.text_ttft_s = text_first_time_holder[0] - start_time
+            else:
+                pass
         except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
             result.error = str(exc)
         finally:
-            result.latency_s = time.perf_counter() - start_time
+            if completed_latency_s is not None:
+                result.latency_s = completed_latency_s
+            else:
+                result.latency_s = time.perf_counter() - start_time
+        if pending_write is not None:
+            if audio_writer is not None:
+                audio_writer.stage(result, pending_write)
+            else:
+                result.wav_path = await asyncio.to_thread(
+                    write_wav_artifact, pending_write
+                )
+        else:
+            pass
         return result
 
     return send_fn
@@ -428,7 +457,12 @@ async def run_omni_seedtts_benchmark(
             disable_tqdm=config.disable_tqdm,
         )
     )
-    outputs = await runner.run(samples, build_send_fn(save_audio_dir=save_audio_dir))
+    audio_writer = DeferredAudioWriter()
+    outputs = await runner.run(
+        samples,
+        build_send_fn(save_audio_dir=save_audio_dir, audio_writer=audio_writer),
+        after_send=audio_writer.write,
+    )
     warn_if_tail_percentile_is_thin(len(outputs))
 
     metrics = compute_speed_metrics(outputs, wall_clock_s=runner.wall_clock_s)

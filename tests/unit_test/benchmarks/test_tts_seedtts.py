@@ -4,6 +4,7 @@
 import argparse
 import asyncio
 import base64
+import builtins
 import io
 import json
 import os
@@ -26,6 +27,7 @@ import requests
 from aiohttp import web
 from pydantic import JsonValue
 
+from benchmarks.benchmarker import runner as runner_module
 from benchmarks.benchmarker import speech
 from benchmarks.benchmarker.data import FinishReason
 from benchmarks.benchmarker.options import (
@@ -61,6 +63,7 @@ from benchmarks.metrics.wer import (
     calculate_wer_metrics,
 )
 from benchmarks.tasks import asr, tts_benchmark
+from benchmarks.tasks import tts as tts_tasks
 from benchmarks.tasks import tts_seedtts as tts
 from benchmarks.tasks.tts import (
     _build_tts_payload,
@@ -1659,3 +1662,287 @@ def test_score_exits_1_when_a_pass_transcribes_nothing(
     with pytest.raises(SystemExit) as stopped:
         cli.main()
     assert stopped.value.code == exit_code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_wav_saving_does_not_inflate_request_latency_or_diverge_from_rtf(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    """WAV conversion and saving used to run synchronously before latency_s was recorded, inflating latency_s past RTF times audio duration and blocking the event loop."""
+    clock_seconds = 10.0
+    event_loop_thread_id = threading.get_ident()
+    convert_thread_ids: list[int] = []
+    write_thread_ids: list[int] = []
+    real_open = builtins.open
+    real_build_wav = tts_tasks._build_streaming_wav_bytes  # noqa: leading-underscore  # production name
+
+    def read_clock() -> float:
+        return clock_seconds
+
+    def slow_build_wav(
+        pcm_chunks: list[bytes], pcm_format: tuple[int, int, int]
+    ) -> bytes:
+        nonlocal clock_seconds
+        convert_thread_ids.append(threading.get_ident())
+        clock_seconds += 0.25
+        return real_build_wav(pcm_chunks, pcm_format)
+
+    def slow_open(
+        file_path: str | os.PathLike[str],
+        mode: str = "r",
+        *,
+        newline: str | None = None,
+        encoding: str | None = None,
+    ) -> io.IOBase:
+        nonlocal clock_seconds
+        if "w" in mode and os.path.dirname(os.path.abspath(os.fspath(file_path))) == (
+            os.path.abspath(str(tmp_path))
+        ):
+            write_thread_ids.append(threading.get_ident())
+            clock_seconds += 0.75
+        else:
+            pass
+        if "b" in mode:
+            return real_open(file_path, mode)
+        else:
+            return real_open(file_path, mode, newline=newline, encoding=encoding)
+
+    monkeypatch.setattr(tts_tasks, "time", SimpleNamespace(perf_counter=read_clock))
+    monkeypatch.setattr(tts_tasks, "_build_streaming_wav_bytes", slow_build_wav)
+    monkeypatch.setattr(tts_tasks, "open", slow_open, raising=False)
+
+    pcm_payload = bytes(16000)
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(8000)
+        wav_file.writeframes(pcm_payload)
+    wav_payload = wav_buffer.getvalue()
+
+    async def iter_pcm_chunks() -> AsyncIterator[tuple[bytes, bool]]:
+        nonlocal clock_seconds
+        clock_seconds += 0.25
+        yield pcm_payload, True
+
+    async def read_wav_body() -> bytes:
+        nonlocal clock_seconds
+        clock_seconds += 0.25
+        return wav_payload
+
+    if stream:
+        response = MagicMock(
+            status=200,
+            headers={
+                "Content-Type": "audio/pcm",
+                "x-sample-rate": "8000",
+                "x-channels": "1",
+                "x-bit-depth": "16",
+            },
+            content=MagicMock(iter_chunks=iter_pcm_chunks),
+        )
+    else:
+        response = MagicMock(
+            status=200,
+            headers={"Content-Type": "audio/wav"},
+            read=read_wav_body,
+        )
+
+    session = MagicMock()
+    session.post.return_value.__aenter__.return_value = response
+
+    send_fn = make_tts_send_fn(
+        "tts",
+        "http://host/v1/audio/speech",
+        stream=stream,
+        save_audio_dir=str(tmp_path),
+    )
+    result = await send_fn(session, SEEDTTS_SAMPLE)
+
+    assert result.is_success
+    assert result.audio_duration_s == pytest.approx(1.0)
+    assert result.latency_s == pytest.approx(0.25)
+    assert result.rtf == pytest.approx(0.25)
+    assert result.rtf * result.audio_duration_s == pytest.approx(result.latency_s)
+    assert len(write_thread_ids) == 1
+    assert write_thread_ids[0] != event_loop_thread_id
+    if stream:
+        assert len(convert_thread_ids) == 1
+        assert convert_thread_ids[0] != event_loop_thread_id
+    else:
+        assert convert_thread_ids == []
+    with wave.open(result.wav_path, "rb") as saved_wav:
+        assert saved_wav.getframerate() == 8000
+        assert saved_wav.getnchannels() == 1
+        assert saved_wav.getsampwidth() == 2
+        assert saved_wav.getnframes() == 8000
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [True, False])
+async def test_slow_wav_writes_do_not_block_slots_or_inflate_benchmark_wall_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: bool,
+) -> None:
+    """Slow WAV writes used to run inside send_fn, blocking the event loop, holding concurrency slots, and inflating wall_clock_s."""
+    output_dir = tmp_path / "results"
+    audio_dir = os.path.abspath(str(output_dir / "audio"))
+    clock_seconds = 100.0
+    clock_lock = threading.Lock()
+    runner_clock_calls = 0
+    wall_clock_recorded = asyncio.Event()
+    write_started = threading.Event()
+    release_writes = threading.Event()
+    event_loop_thread_id = threading.get_ident()
+    write_thread_ids: list[int] = []
+    real_open = builtins.open
+
+    def read_tts_clock() -> float:
+        with clock_lock:
+            return clock_seconds
+
+    def read_runner_clock() -> float:
+        nonlocal runner_clock_calls
+        runner_clock_calls += 1
+        if runner_clock_calls == 2:
+            wall_clock_recorded.set()
+        else:
+            pass
+        with clock_lock:
+            return clock_seconds
+
+    def slow_open(
+        file_path: str | os.PathLike[str],
+        mode: str = "r",
+        *,
+        newline: str | None = None,
+        encoding: str | None = None,
+    ) -> io.IOBase:
+        nonlocal clock_seconds
+        if (
+            "w" in mode
+            and os.path.dirname(os.path.abspath(os.fspath(file_path))) == audio_dir
+        ):
+            write_thread_ids.append(threading.get_ident())
+            write_started.set()
+            assert release_writes.wait(timeout=5)
+            with clock_lock:
+                clock_seconds += 5.0
+        else:
+            pass
+        if "b" in mode:
+            return real_open(file_path, mode)
+        else:
+            return real_open(file_path, mode, newline=newline, encoding=encoding)
+
+    monkeypatch.setattr(tts_tasks, "time", SimpleNamespace(perf_counter=read_tts_clock))
+    monkeypatch.setattr(
+        runner_module, "time", SimpleNamespace(perf_counter=read_runner_clock)
+    )
+    monkeypatch.setattr(tts_tasks, "open", slow_open, raising=False)
+
+    pcm_payload = bytes(16000)
+    wav_buffer = io.BytesIO()
+    with wave.open(wav_buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(8000)
+        wav_file.writeframes(pcm_payload)
+    wav_payload = wav_buffer.getvalue()
+    served_count = 0
+
+    async def speech(request: web.Request) -> web.Response:
+        nonlocal clock_seconds, served_count
+        await request.json()
+        served_count += 1
+        with clock_lock:
+            clock_seconds += 0.2
+        if stream:
+            return web.Response(
+                body=pcm_payload,
+                content_type="audio/pcm",
+                headers={
+                    "X-SGLang-Omni-Speech-Id": f"speech-{served_count}",
+                    "X-Sample-Rate": "8000",
+                    "X-Channels": "1",
+                    "X-Bit-Depth": "16",
+                },
+            )
+        else:
+            return web.Response(body=wav_payload, content_type="audio/wav")
+
+    async def outcome(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "finish_reason": "stop",
+                "usage": {
+                    "prompt_tokens": 5,
+                    "completion_tokens": 20,
+                    "engine_time_s": 0.2,
+                },
+            }
+        )
+
+    application = web.Application()
+    application.router.add_post("/v1/audio/speech", speech)
+    application.router.add_get("/v1/audio/speech/{speech_id}", outcome)
+    server = web.AppRunner(application)
+    await server.setup()
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.setblocking(False)
+        base_url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+        await web.SockSite(server, listener).start()
+        try:
+            config = TtsSeedttsBenchmarkConfig(
+                model="tts",
+                meta="unused",
+                base_url=base_url,
+                voice_clone=False,
+                no_ref_text=True,
+                stream=stream,
+                warmup=0,
+                concurrency=1,
+                disable_tqdm=True,
+                output_dir=str(output_dir),
+            )
+            task = asyncio.create_task(
+                tts.run_tts_seedtts_benchmark(
+                    config,
+                    samples=[make_sample("s0"), make_sample("s1")],
+                )
+            )
+            try:
+                await asyncio.wait_for(wall_clock_recorded.wait(), timeout=5)
+                assert await asyncio.to_thread(write_started.wait, 5)
+                assert not task.done()
+            finally:
+                release_writes.set()
+            results = await asyncio.wait_for(task, timeout=5)
+        finally:
+            await server.cleanup()
+
+    assert results["summary"]["wall_clock_s"] == pytest.approx(0.4)
+    assert len(results["per_request"]) == 2
+    assert len(write_thread_ids) == 2
+    assert all(tid != event_loop_thread_id for tid in write_thread_ids)
+    for entry in results["per_request"]:
+        assert entry["is_success"] is True
+        assert entry["latency_s"] == pytest.approx(0.2)
+        assert entry["rtf"] == pytest.approx(0.2)
+        assert entry["rtf"] * entry["audio_duration_s"] == pytest.approx(
+            entry["latency_s"]
+        )
+        assert entry["wav_path"] and Path(entry["wav_path"]).is_file()
+        if stream:
+            assert entry["finish_reason"] == "stop"
+            assert entry["completion_tokens"] == 20
+        else:
+            pass
+    generated = json.loads((output_dir / "generated.json").read_text())
+    assert [entry["sample_id"] for entry in generated] == ["s0", "s1"]
+    assert all(Path(entry["wav_path"]).is_file() for entry in generated)
