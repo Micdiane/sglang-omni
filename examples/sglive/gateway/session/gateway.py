@@ -156,7 +156,8 @@ class Gateway(Speech, Routing, Questions, BarControl, Front):
         self.front_delegate_ready = False
         self.delegate_call_id: str | None = None
         self.delegate_received_at: float | None = None
-        self.deferred_delegate: asyncio.Task | None = None
+        self.deferred_delegate: asyncio.Task[None] | None = None
+        self.deferred_delegate_call_id: str | None = None
         self.confirm_declined = False
         self.stop_generation = 0
         self.speech_generation = 0
@@ -512,10 +513,24 @@ class Gateway(Speech, Routing, Questions, BarControl, Front):
         cancelled_call_id, self.delegate_call_id = self.delegate_call_id, None
         self.delegate_received_at = None
         self.last_action_t = None
+        if self.deferred_delegate is asyncio.current_task():
+            deferred = None
+            cancelled_deferred_call_id = None
+        else:
+            deferred, self.deferred_delegate = self.deferred_delegate, None
+            deferred_call_id, self.deferred_delegate_call_id = (
+                self.deferred_delegate_call_id,
+                None,
+            )
+            cancelled_deferred_call_id = (
+                deferred_call_id
+                if deferred is not None and not deferred.done()
+                else None
+            )
         # A spoken stop is itself the pending request.
         interrupted = [
             task
-            for task in (pending, active)
+            for task in (pending, active, deferred)
             if task and not task.done() and task is not asyncio.current_task()
         ]
         for task in interrupted:
@@ -552,13 +567,16 @@ class Gateway(Speech, Routing, Questions, BarControl, Front):
                 self.remember_cancelled_response(self.front_response_id)
                 self.cancel_pending = False
             await self.front_send({"type": "response.cancel"})
-        if cancelled_call_id is not None and self.front:
-            outcome = (
-                "Task superseded by a new request."
-                if reason == "superseded"
-                else f"Task stopped ({reason})."
-            )
-            await self.send_delegate_output(cancelled_call_id, outcome)
+        for call_id in (cancelled_call_id, cancelled_deferred_call_id):
+            if call_id is not None and self.front:
+                outcome = (
+                    "Task superseded by a new request."
+                    if reason == "superseded"
+                    else f"Task stopped ({reason})."
+                )
+                await self.send_delegate_output(call_id, outcome)
+            else:
+                pass
         await self.broadcast(
             {
                 "type": "stopped",

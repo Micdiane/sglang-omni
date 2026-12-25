@@ -1184,3 +1184,207 @@ class FrontDelegateTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ignored)
         self.assertEqual(ignored[-1]["text"], "今天天气不错")
         self.assertNotIn("terminal", ignored[-1])
+
+    async def test_typed_text_cancels_deferred_delegate_instead_of_being_overwritten(
+        self,
+    ) -> None:
+        """A deferred delegate waiting on speech must not wake up and cancel a newer typed request."""
+        self.gateway.front = AsyncMock()
+        self.gateway.front_delegate_ready = True
+        started_a = asyncio.Event()
+        gate_a = asyncio.Event()
+        started_tasks: list[str] = []
+
+        async def fake_run(executor_self: object, prompt: str) -> None:
+            started_tasks.append(prompt)
+            if 'asks: "Task A"' in prompt:
+                started_a.set()
+                await gate_a.wait()
+            else:
+                await executor_self.emit({"type": "done", "answer": "Done."})
+            return None
+
+        loud_pcm = array("h", [2000] * 2048).tobytes()
+
+        with (
+            patch.object(Executor, "run", fake_run),
+            patch.object(
+                routing,
+                "route_request",
+                AsyncMock(return_value={"action": "look"}),
+            ),
+        ):
+            self.gateway.start_delegated_task("call-a", "Task A", 0.0)
+            await asyncio.wait_for(started_a.wait(), timeout=5)
+
+            await self.gateway.on_mic(loud_pcm)
+            self.gateway.start_delegated_task("call-b", "Task B", 0.0)
+            deferred = self.gateway.deferred_delegate
+            self.assertIsNotNone(deferred)
+            await asyncio.sleep(0)
+
+            self.gateway.start_text("Open settings", 0.0)
+            typed_request = self.gateway.pending
+            self.assertIsNotNone(typed_request)
+            await asyncio.gather(deferred, typed_request, return_exceptions=True)
+            await asyncio.sleep(0)
+
+        self.assertIsNone(self.gateway.deferred_delegate)
+        self.assertTrue(deferred.cancelled())
+        self.assertEqual(len(started_tasks), 2)
+        self.assertIn("Open settings", started_tasks[1])
+        self.assertFalse(any("Task B" in prompt for prompt in started_tasks))
+        outputs = [
+            json.loads(call.args[0])["item"]
+            for call in self.gateway.front.send.call_args_list
+            if json.loads(call.args[0])["type"] == "conversation.item.create"
+        ]
+        by_id = {item["call_id"]: item["output"] for item in outputs}
+        self.assertIn("call-b", by_id)
+        self.assertIn("cancelled", by_id["call-b"].lower())
+
+    async def test_typed_stop_cancels_deferred_delegate_and_stops_active_task(
+        self,
+    ) -> None:
+        """A typed stop command must stop the active task instead of being cancelled by a deferred delegate."""
+        self.gateway.front = AsyncMock()
+        self.gateway.front_delegate_ready = True
+        started_a = asyncio.Event()
+        gate_a = asyncio.Event()
+        started_tasks: list[str] = []
+
+        async def fake_run(executor_self: object, prompt: str) -> None:
+            started_tasks.append(prompt)
+            if 'asks: "Task A"' in prompt:
+                started_a.set()
+                await gate_a.wait()
+            else:
+                pass
+            return None
+
+        loud_pcm = array("h", [2000] * 2048).tobytes()
+
+        with patch.object(Executor, "run", fake_run):
+            self.gateway.start_delegated_task("call-a", "Task A", 0.0)
+            await asyncio.wait_for(started_a.wait(), timeout=5)
+
+            await self.gateway.on_mic(loud_pcm)
+            self.gateway.start_delegated_task("call-b", "Task B", 0.0)
+            deferred = self.gateway.deferred_delegate
+            self.assertIsNotNone(deferred)
+            await asyncio.sleep(0)
+
+            self.gateway.start_text("stop", 0.0)
+            stop_request = self.gateway.pending
+            self.assertIsNotNone(stop_request)
+            await asyncio.gather(deferred, stop_request, return_exceptions=True)
+            await asyncio.sleep(0)
+
+        self.assertIsNone(self.gateway.task)
+        self.assertIsNone(self.gateway.deferred_delegate)
+        self.assertEqual(len(started_tasks), 1)
+        self.assertIn("Task A", started_tasks[0])
+        outputs = [
+            json.loads(call.args[0])["item"]
+            for call in self.gateway.front.send.call_args_list
+            if json.loads(call.args[0])["type"] == "conversation.item.create"
+        ]
+        by_id = {item["call_id"]: item["output"] for item in outputs}
+        self.assertIn("call-b", by_id)
+        self.assertIn("cancelled", by_id["call-b"].lower())
+
+    async def test_stop_cancels_and_awaits_deferred_delegate_with_stop_reason(
+        self,
+    ) -> None:
+        """Stopping by button must finish cancelling a deferred delegate before returning and report the button reason."""
+        self.gateway.front = AsyncMock()
+        self.gateway.front_delegate_ready = True
+        started_a = asyncio.Event()
+        gate_a = asyncio.Event()
+        started_tasks: list[str] = []
+
+        async def fake_run(executor_self: object, prompt: str) -> None:
+            started_tasks.append(prompt)
+            if 'asks: "Task A"' in prompt:
+                started_a.set()
+                await gate_a.wait()
+            else:
+                pass
+            return None
+
+        loud_pcm = array("h", [2000] * 2048).tobytes()
+
+        with patch.object(Executor, "run", fake_run):
+            self.gateway.start_delegated_task("call-a", "Task A", 0.0)
+            await asyncio.wait_for(started_a.wait(), timeout=5)
+
+            await self.gateway.on_mic(loud_pcm)
+            self.gateway.start_delegated_task("call-b", "Task B", 0.0)
+            deferred = self.gateway.deferred_delegate
+            self.assertIsNotNone(deferred)
+            await asyncio.sleep(0)
+
+            await self.gateway.stop("button")
+            # Stop must not return while the deferred delegate is still running.
+            self.assertTrue(deferred.done())
+            self.assertIsNone(self.gateway.deferred_delegate)
+
+        self.assertEqual(len(started_tasks), 1)
+        outputs = [
+            json.loads(call.args[0])["item"]
+            for call in self.gateway.front.send.call_args_list
+            if json.loads(call.args[0])["type"] == "conversation.item.create"
+        ]
+        by_id = {item["call_id"]: item["output"] for item in outputs}
+        self.assertEqual(by_id["call-b"], "Task stopped (button).")
+
+    async def test_immediate_delegate_cancels_waking_deferred_delegate(
+        self,
+    ) -> None:
+        """A newer immediate delegate must cancel a deferred delegate waking from cleared speech."""
+        self.gateway.front = AsyncMock()
+        self.gateway.front_delegate_ready = True
+        started_a = asyncio.Event()
+        gate_a = asyncio.Event()
+        started_tasks: list[str] = []
+
+        async def fake_run(executor_self: object, prompt: str) -> None:
+            started_tasks.append(prompt)
+            if 'asks: "Task A"' in prompt:
+                started_a.set()
+                await gate_a.wait()
+            else:
+                await executor_self.emit({"type": "done", "answer": "Task C done."})
+            return None
+
+        loud_pcm = array("h", [2000] * 2048).tobytes()
+
+        with patch.object(Executor, "run", fake_run):
+            self.gateway.start_delegated_task("call-a", "Task A", 0.0)
+            await asyncio.wait_for(started_a.wait(), timeout=5)
+
+            await self.gateway.on_mic(loud_pcm)
+            self.gateway.start_delegated_task("call-b", "Task B", 0.0)
+            deferred = self.gateway.deferred_delegate
+            self.assertIsNotNone(deferred)
+            await asyncio.sleep(0)
+
+            # Speech ends and wakes call-b in the loop queue just before call-c arrives on the immediate path.
+            self.gateway.drop_speech()
+            self.gateway.start_delegated_task("call-c", "Task C", 0.0)
+            immediate = self.gateway.pending
+            self.assertIsNotNone(immediate)
+            await asyncio.gather(deferred, immediate, return_exceptions=True)
+            await asyncio.sleep(0)
+
+        self.assertEqual(len(started_tasks), 2)
+        self.assertIn("Task C", started_tasks[1])
+        self.assertFalse(any("Task B" in prompt for prompt in started_tasks))
+        outputs = [
+            json.loads(call.args[0])["item"]
+            for call in self.gateway.front.send.call_args_list
+            if json.loads(call.args[0])["type"] == "conversation.item.create"
+        ]
+        by_id = {item["call_id"]: item["output"] for item in outputs}
+        self.assertIn("cancelled", by_id["call-b"].lower())
+        self.assertEqual(by_id["call-c"], "Task C done.")

@@ -65,6 +65,7 @@ class Front:
             self.front = None
             self.front_delegate_ready = False
             self.delegate_call_id = None
+            self.deferred_delegate_call_id = None
             # Note (Jiaxin Deng): a request that replaces a task can find the front closed; that is not the request's error.
             token = REQUEST_ID.set(None)
             try:
@@ -81,6 +82,7 @@ class Front:
             self.front_task = self.front = None
             self.front_delegate_ready = False
             self.delegate_call_id = None
+            self.deferred_delegate_call_id = None
             self.front_seq = 0
             self.mic_ms = 0.0
 
@@ -222,6 +224,7 @@ class Front:
             self.front = None
             self.front_delegate_ready = False
             self.delegate_call_id = None
+            self.deferred_delegate_call_id = None
             self.front_seq = 0
             self.mic_ms = 0.0
             await asyncio.sleep(1)

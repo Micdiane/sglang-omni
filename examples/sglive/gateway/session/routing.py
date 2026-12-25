@@ -74,6 +74,8 @@ class Routing:
     speech: list[bytes]
     pending_audio: bytes
     pending: asyncio.Task | None
+    deferred_delegate: asyncio.Task[None] | None
+    deferred_delegate_call_id: str | None
     checking_stop: bool
     pending_asr: asyncio.Task[None] | None
     pending_text: str | None
@@ -85,6 +87,7 @@ class Routing:
     track_progress: bool
 
     def start_text(self, text: str, received: float, request_id: object = None) -> None:
+        self.cancel_deferred_delegate()
         request_id = valid_request_id(request_id)
         keep_transcript = (
             request_id is None
@@ -160,6 +163,26 @@ class Routing:
     def mark_speech_consumed(self, reason: str) -> None:
         self.consumed_speech_reason = reason
 
+    def cancel_deferred_delegate(self) -> None:
+        deferred, self.deferred_delegate = self.deferred_delegate, None
+        call_id, self.deferred_delegate_call_id = self.deferred_delegate_call_id, None
+        if (
+            deferred is not None
+            and not deferred.done()
+            and deferred is not asyncio.current_task()
+        ):
+            deferred.cancel()
+            if call_id is not None and self.front is not None:
+                asyncio.create_task(
+                    self.send_delegate_output(
+                        call_id, "Task was cancelled before starting."
+                    )
+                )
+            else:
+                pass
+        else:
+            pass
+
     def start_delegated_task(
         self, call_id: str, task_text: str, received: float
     ) -> None:
@@ -199,8 +222,8 @@ class Routing:
         )
         stop_gen = self.stop_generation
         if wait_for_speech:
-            if self.deferred_delegate is not None and not self.deferred_delegate.done():
-                self.deferred_delegate.cancel()
+            self.cancel_deferred_delegate()
+            self.deferred_delegate_call_id = call_id
             self.deferred_delegate = asyncio.create_task(
                 self.run_delegated_task(
                     call_id,
@@ -218,6 +241,7 @@ class Routing:
                 self.send_delegate_output(call_id, self.consumed_speech_reason)
             )
             return
+        self.cancel_deferred_delegate()
         self.cancel_pending = False
         self.hold()
         self.carried = self.pending_audio = b""
@@ -300,21 +324,39 @@ class Routing:
         stop_gen: int | None = None,
     ) -> None:
         task_started = False
+        is_deferred = wait_for_speech or pending_stop_check is not None
         try:
-            if wait_for_speech or pending_stop_check is not None:
+            if is_deferred:
                 check_stop_gen = self.stop_generation if stop_gen is None else stop_gen
                 aborted = await self.wait_for_speech_stop_check(
                     pending_stop_check, check_stop_gen, received
                 )
+                if self.deferred_delegate is asyncio.current_task():
+                    self.deferred_delegate = None
+                else:
+                    pass
                 if aborted:
-                    if self.dictating:
-                        outcome = "Dictation mode is active; ignored delegated task."
-                    elif self.consumed_speech_reason is not None:
-                        outcome = self.consumed_speech_reason
+                    if self.deferred_delegate_call_id == call_id:
+                        self.deferred_delegate_call_id = None
+                        if self.dictating:
+                            outcome = (
+                                "Dictation mode is active; ignored delegated task."
+                            )
+                        elif self.consumed_speech_reason is not None:
+                            outcome = self.consumed_speech_reason
+                        else:
+                            outcome = "Task stopped (voice)."
+                        await self.send_delegate_output(call_id, outcome)
                     else:
-                        outcome = "Task stopped (voice)."
-                    await self.send_delegate_output(call_id, outcome)
+                        pass
                     return
+                else:
+                    pass
+                if self.deferred_delegate_call_id == call_id:
+                    self.deferred_delegate_call_id = None
+                else:
+                    pass
+                is_deferred = False
                 self.cancel_pending = False
                 self.hold()
                 self.carried = self.pending_audio = b""
@@ -325,8 +367,6 @@ class Routing:
                 if self.listen_ahead:
                     self.listen_ahead.reset()
                 self.pending = asyncio.current_task()
-                if self.deferred_delegate is asyncio.current_task():
-                    self.deferred_delegate = None
             await self.begin_task(task_text, speech_end, vision=True)
             self.delegate_call_id = call_id
             self.delegate_received_at = received
@@ -377,13 +417,21 @@ class Routing:
         except asyncio.CancelledError:
             if self.delegate_call_id == call_id:
                 await self.report_delegate_output(call_id, "Task was cancelled.")
-            elif not task_started:
+            elif not task_started and (
+                not is_deferred or self.deferred_delegate_call_id == call_id
+            ):
+                if self.deferred_delegate_call_id == call_id:
+                    self.deferred_delegate_call_id = None
+                else:
+                    pass
                 outcome = (
                     "Task stopped (voice)."
                     if stop_gen is not None and self.stop_generation != stop_gen
                     else "Task was cancelled before starting."
                 )
                 await self.send_delegate_output(call_id, outcome)
+            else:
+                pass
             raise
         except Exception as exc:
             await self.broadcast(
@@ -400,16 +448,34 @@ class Routing:
             failure = f"Task failed: {type(exc).__name__}: {exc}"
             if self.delegate_call_id == call_id:
                 await self.report_delegate_output(call_id, failure)
-            elif not task_started:
+            elif not task_started and (
+                not is_deferred or self.deferred_delegate_call_id == call_id
+            ):
+                if self.deferred_delegate_call_id == call_id:
+                    self.deferred_delegate_call_id = None
+                else:
+                    pass
                 await self.send_delegate_output(call_id, failure)
+            else:
+                pass
         finally:
             if self.deferred_delegate is asyncio.current_task():
                 self.deferred_delegate = None
+            else:
+                pass
+            if self.deferred_delegate_call_id == call_id:
+                self.deferred_delegate_call_id = None
+            else:
+                pass
             if self.delegate_call_id == call_id:
                 self.delegate_call_id = None
+            else:
+                pass
             if self.pending is asyncio.current_task():
                 self.pending = None
                 self.release()
+            else:
+                pass
 
     def make_executor(
         self, vision: bool, emit: Emit, confirm: Confirm | None = None
